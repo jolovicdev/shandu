@@ -343,6 +343,11 @@ class RunStore:
         payload = _read_json(self.run_dir(run_id) / "settings.json")
         return payload if isinstance(payload, dict) else None
 
+    def run_stats(self, run_id: str) -> dict[str, Any]:
+        raw_result = _read_json(self.run_dir(run_id) / "result.json")
+        raw_stats = raw_result.get("run_stats") if isinstance(raw_result, dict) else None
+        return dict(raw_stats) if isinstance(raw_stats, dict) else {}
+
     def list_runs(self) -> list[RunSummary]:
         if not self.root.is_dir():
             return []

@@ -457,3 +457,56 @@ def test_auditor_rpartition_bold_sentences_and_spacing() -> None:
     assert "Revenue grew 15% [2]." in outcome.markdown
     assert "- item." in outcome.markdown
     assert desk.payloads[0]["sources"][0]["published_at"] == ["2025-01-01"]
+
+
+def test_audit_preserves_inline_code_brackets_in_verdict_and_masking() -> None:
+    from shandu.agents.auditor import CitationAuditor, _AuditPayload, _cited_units, _MarkerVerdict, _UnitVerdict
+    from shandu.contracts import CitationEntry, EvidenceRecord
+
+    line = "Call `fn[0](` safely (see docs) for details [1]."
+    units = _cited_units(line)
+    assert len(units) == 1
+    assert units[0].citation_ids == (1,)
+
+    async def arun(worker, job):
+        del worker
+        payload = json.loads(job.input.split("Input JSON:\n", 1)[1])
+        return SimpleNamespace(
+            status="completed",
+            data=_AuditPayload(
+                units=[
+                    _UnitVerdict(
+                        unit_id=u["unit_id"],
+                        markers=[_MarkerVerdict(citation_id=1, verdict="supported")],
+                    )
+                    for u in payload["units"]
+                ]
+            ),
+            metrics={},
+        )
+
+    desk = SimpleNamespace(arun=arun)
+    runtime = SimpleNamespace(settings=SimpleNamespace(model="m"), desk=desk)
+    cits = [
+        CitationEntry(
+            citation_id=1,
+            evidence_ids=["e1"],
+            url="https://a.org",
+            title="A",
+            publisher="a.org",
+            accessed_at="2026-11-27",
+        )
+    ]
+    evs = [
+        EvidenceRecord(
+            evidence_id="e1",
+            task_id="t1",
+            query="q",
+            requested_url="https://a.org",
+            title="A",
+            snippet="s",
+            extracted_text="text",
+        )
+    ]
+    outcome = asyncio.run(CitationAuditor(runtime).audit(line, cits, evs))
+    assert outcome.verdicts[0].sentence == "Call `fn[0](` safely (see docs) for details ."

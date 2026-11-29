@@ -53,3 +53,29 @@ def test_package_has_no_asyncio_run_calls() -> None:
             offenders.append(str(path))
 
     assert offenders == []
+
+
+def test_cancel_and_wait_returns_promptly_when_cancelled_before_start() -> None:
+    import time
+
+    runner = get_async_runner()
+    gate = threading.Event()
+    blocker_started = threading.Event()
+
+    async def block_loop() -> None:
+        blocker_started.set()
+        gate.wait(timeout=2)
+
+    async def never_runs() -> str:
+        return "unreachable"
+
+    blocker = runner.submit(block_loop())
+    assert blocker_started.wait(timeout=2)
+    queued = runner.submit(never_runs())
+    queued.cancel()
+    gate.set()
+    started = time.monotonic()
+    runner.cancel_and_wait(queued, timeout=2.0)
+    elapsed = time.monotonic() - started
+    blocker.result(timeout=2)
+    assert elapsed < 0.5

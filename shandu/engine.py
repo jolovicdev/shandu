@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 
 from .agents import CitationAgent, LeadAgent, SearchSubagent
@@ -15,6 +15,7 @@ from .interfaces import (
     AISearchServiceLike,
     DetailLevel,
     OrchestratorLike,
+    ProgressCallback,
     RuntimeInspectLike,
 )
 from .orchestration import LeadOrchestrator
@@ -27,8 +28,6 @@ from .runtime.bootstrap import (
 from .services import AISearchService, ReportService, ScrapeService, SearchService
 from .services.scholarly import ScholarlySearchService
 from .services.run_store import RunNotFoundError, RunStore, RunSummary
-
-ProgressCallback = Callable[[RunEvent], Any]
 
 
 @contextmanager
@@ -69,7 +68,7 @@ class ShanduEngine:
         search_service = SearchService()
         scrape_service = ScrapeService()
         scholarly_service = ScholarlySearchService()
-        run_store = RunStore(Path(runtime.settings.storage_dir) / "runs")
+        run_store = RunStore(Path(runtime.settings.storage_dir).expanduser() / "runs")
         report_service = ReportService()
 
         lead = LeadAgent(runtime, writer_model=writer_model)
@@ -194,7 +193,6 @@ class ShanduEngine:
         except RunNotFoundError:
             with _bootstrap_run():
                 return self._runtime.inspect_run(run_id)
-        result = self._run_store.load_result(run_id)
         return {
             "exists": True,
             "run_id": run_id,
@@ -205,7 +203,7 @@ class ShanduEngine:
             "input": stored.request.model_dump(mode="json"),
             "settings": self._run_store.settings(run_id),
             "output": None,
-            "output_json": {"run_stats": result.run_stats},
+            "output_json": {"run_stats": self._run_store.run_stats(run_id)},
             "events": self._run_store.events(run_id),
         }
 

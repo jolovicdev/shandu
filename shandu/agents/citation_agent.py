@@ -187,7 +187,7 @@ class CitationAgent:
                 title = from_url or publisher
             title = self._without_site_suffix(title, publisher, host)
             evidence_ids = sorted({entry.evidence_id for entry in items})
-            keys = list(self._same_work_keys(url, title, publisher))
+            keys = self._same_work_keys(url, title, publisher)
             if final_url and final_url != url:
                 for key in self._same_work_keys(final_url, title, publisher):
                     if key not in keys:

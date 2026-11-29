@@ -39,6 +39,21 @@ def collect_llm_usage(report: Any) -> dict[str, Any] | None:
     # that as a price would make a cost budget look enforced when it is not.
     if _is_number(cost) and cost > 0:
         collected["cost_usd"] = cost
+    events = getattr(report, "events", None)
+    if isinstance(events, list):
+        completed_events = [
+            event for event in events if getattr(event, "type", None) == "llm.completed"
+        ]
+        if len(completed_events) > 1 and collected:
+            collected["llm_calls"] = len(completed_events)
+            cost_events = sum(
+                1
+                for event in completed_events
+                if _is_number((getattr(event, "payload", None) or {}).get("cost"))
+                and (getattr(event, "payload", None) or {})["cost"] > 0
+            )
+            if cost_events:
+                collected["cost_events"] = cost_events
     return collected or None
 
 
@@ -49,10 +64,36 @@ def add_usage(
         return total
     merged = dict(total or {})
     for key, value in usage.items():
-        if key == "llm_calls" or not _is_number(value):
+        if key in ("llm_calls", "cost_events") or not _is_number(value):
             continue
         merged[key] = merged.get(key, 0) + value
+    raw_base = (total or {}).get("llm_calls")
+    base_calls = (
+        int(raw_base)
+        if _is_number(raw_base) and raw_base > 0
+        else (1 if total else 0)
+    )
     raw_calls = usage.get("llm_calls", 1)
     added_calls = int(raw_calls) if _is_number(raw_calls) and raw_calls > 0 else 1
-    merged["llm_calls"] = (total or {}).get("llm_calls", 0) + added_calls
+    merged["llm_calls"] = base_calls + added_calls
+    if "cost_events" in (total or {}) or "cost_events" in usage or (
+        total and ("cost_usd" in total) != ("cost_usd" in usage)
+    ):
+        raw_base_cost = (total or {}).get("cost_events")
+        base_cost = (
+            int(raw_base_cost)
+            if isinstance(raw_base_cost, int)
+            and not isinstance(raw_base_cost, bool)
+            and raw_base_cost >= 0
+            else (base_calls if total and "cost_usd" in total else 0)
+        )
+        raw_added_cost = usage.get("cost_events")
+        added_cost = (
+            int(raw_added_cost)
+            if isinstance(raw_added_cost, int)
+            and not isinstance(raw_added_cost, bool)
+            and raw_added_cost >= 0
+            else (added_calls if "cost_usd" in usage else 0)
+        )
+        merged["cost_events"] = base_cost + added_cost
     return merged

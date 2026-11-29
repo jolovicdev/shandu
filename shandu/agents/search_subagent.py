@@ -35,7 +35,7 @@ from ..prompts import (
     selector_instructions,
     selector_job,
 )
-from ..runtime.calls import ProviderRejectedError, structured_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, structured_call
 from ..runtime.costing import collect_llm_usage
 from ..runtime.roles import role_model
 from ..services.findings import verified_claims
@@ -95,14 +95,6 @@ def _dated_before(published_at: str | None, since: date) -> bool:
         return False
 
 
-def _report_reason(report: Any) -> str:
-    errors = getattr(report, "errors", None) or []
-    detail = "; ".join(str(item) for item in errors if str(item).strip())
-    if detail:
-        return detail[:300]
-    return f"status={getattr(report, 'status', 'unknown')}"
-
-
 class _ExtractedClaim(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -141,9 +133,8 @@ def assess_source_quality(
     """Score an assessed source from its provenance signals.
 
     The score starts from a per-class tier and loses small amounts for missing
-    date, missing author, promotional intent, and secondhand summaries. Every
-    credibility constant lives here. Callers handle the non-assessed buckets
-    (snippet-only, unassessed) directly.
+    date, missing author, promotional intent, and secondhand summaries. Callers
+    handle the non-assessed buckets (snippet-only, unassessed) directly.
 
     A publisher writing about itself is the primary record of its own facts, so
     that is flagged for the writer to attribute rather than scored down.
@@ -281,6 +272,8 @@ class SearchSubagent:
         successful_pages: list[ScrapedPageLike] = []
         too_old: list[ScrapedPageLike] = []
         out_of_scope_redirects: list[ScrapedPageLike] = []
+        duplicate_redirects: list[ScrapedPageLike] = []
+        seen_final_keys: set[str] = set(read)
         # A blocked, empty, or too-old page gives the task nothing to read, so
         # the next-ranked candidates take its place until the task has its
         # pages, the candidates run out, or the rounds are spent.
@@ -309,34 +302,29 @@ class SearchSubagent:
                 },
             )
             batch_pages, batch_missed = await self._scrape.scrape_many(batch)
-            if extracted_urls is not None:
-                for page in batch_pages:
-                    if page.fetch_error is None:
-                        extracted_urls.add(page_key(page.url))
+            for page in batch_pages:
+                if page.fetch_error is not None:
+                    continue
+                req_key = page_key(page.requested_url)
+                final_key = page_key(page.url)
+                if final_key != req_key and (
+                    final_key in seen_final_keys
+                    or (extracted_urls is not None and final_key in extracted_urls)
+                ):
+                    duplicate_redirects.append(page)
+                    continue
+                seen_final_keys.add(final_key)
+                if extracted_urls is not None:
+                    extracted_urls.add(final_key)
+                if since is not None and _dated_before(page.published_at, since):
+                    too_old.append(page)
+                elif not self._in_scope(page.url, None, request):
+                    out_of_scope_redirects.append(page)
+                else:
+                    successful_pages.append(page)
             urls.extend(batch)
             pages.extend(batch_pages)
             scrape_missed += batch_missed
-            too_old = [
-                page
-                for page in pages
-                if page.fetch_error is None
-                and since is not None
-                and _dated_before(page.published_at, since)
-            ]
-            out_of_scope_redirects = [
-                page
-                for page in pages
-                if page.fetch_error is None
-                and page not in too_old
-                and not self._in_scope(page.url, None, request)
-            ]
-            successful_pages = [
-                page
-                for page in pages
-                if page.fetch_error is None
-                and page not in too_old
-                and page not in out_of_scope_redirects
-            ]
         canonical_urls = {url: page_key(url) for url in urls}
         missed_pages = [p for p in pages if p.fetch_error is not None]
         missed_count = max(scrape_missed, len(missed_pages), max(0, len(urls) - len(pages)))
@@ -359,9 +347,9 @@ class SearchSubagent:
             if canonical_hit_url:
                 hits_by_url.setdefault(canonical_hit_url, entry)
 
-        skipped_pages = set(id(page) for page in too_old) | set(
-            id(page) for page in out_of_scope_redirects
-        )
+        skipped_pages = {
+            id(page) for page in (*too_old, *out_of_scope_redirects, *duplicate_redirects)
+        }
         evidence: list[EvidenceRecord] = await asyncio.gather(
             *(
                 self._page_evidence(
@@ -379,40 +367,19 @@ class SearchSubagent:
             hit_payload = hits_by_url.get(url) or hits_by_url.get(canonical_url)
             if hit_payload is None:
                 continue
-            snippet = str(hit_payload.get("snippet", "")).strip()
-            title = str(hit_payload.get("title", "")).strip() or url
-            extracted_text = snippet or title
-            credibility: float = _SNIPPET_ONLY_CREDIBILITY
-            quality_flags: list[QualityFlag] = ["snippet_only"]
             evidence.append(
-                EvidenceRecord(
-                    evidence_id=new_id(),
-                    task_id=task.task_id,
-                    query=task.focus,
-                    search_query=hit_payload.get("query") if hit_payload else None,
+                await self._snippet_fallback_evidence(
+                    task=task,
                     requested_url=url,
+                    trace_url=url,
                     domain=urlparse(url).netloc or None,
-                    title=title,
-                    snippet=snippet or title,
-                    extracted_text=extracted_text,
-                    confidence=0.33,
-                    source_type="search_snippet",
-                    extraction_method=_SNIPPET_FALLBACK_METHOD,
-                    relevance_score=0.33,
-                    credibility_score=credibility,
-                    quality_flags=quality_flags,
+                    site_name=None,
+                    fallback_title=url,
                     fetch_error="scrape_failed",
+                    include_trace_error=False,
+                    hit_payload=hit_payload,
+                    progress_callback=progress_callback,
                 )
-            )
-            await self._emit_trace(
-                progress_callback,
-                "fallback_evidence",
-                {
-                    "task_id": task.task_id,
-                    "url": url,
-                    "title": title,
-                    "confidence": 0.33,
-                },
             )
 
         return evidence
@@ -488,6 +455,54 @@ class SearchSubagent:
         )
         return kept, error
 
+    async def _snippet_fallback_evidence(
+        self,
+        *,
+        task: SubagentTask,
+        requested_url: str,
+        trace_url: str,
+        domain: str | None,
+        site_name: str | None,
+        fallback_title: str,
+        fetch_error: str,
+        include_trace_error: bool,
+        hit_payload: dict[str, str] | None,
+        progress_callback: SearchTraceCallback | None,
+    ) -> EvidenceRecord:
+        snippet = str(hit_payload.get("snippet", "") if hit_payload else "").strip()
+        title = (
+            str(hit_payload.get("title", "") if hit_payload else fallback_title).strip()
+            or trace_url
+        )
+        trace_payload: dict[str, Any] = {
+            "task_id": task.task_id,
+            "url": trace_url,
+            "title": title,
+            "confidence": 0.33,
+        }
+        if include_trace_error:
+            trace_payload["fetch_error"] = fetch_error
+        await self._emit_trace(progress_callback, "fallback_evidence", trace_payload)
+        return EvidenceRecord(
+            evidence_id=new_id(),
+            task_id=task.task_id,
+            query=task.focus,
+            search_query=hit_payload.get("query") if hit_payload else None,
+            requested_url=requested_url,
+            domain=domain,
+            title=title,
+            site_name=site_name,
+            snippet=snippet or title,
+            extracted_text=snippet or title,
+            confidence=0.33,
+            source_type="search_snippet",
+            extraction_method=_SNIPPET_FALLBACK_METHOD,
+            relevance_score=0.33,
+            credibility_score=_SNIPPET_ONLY_CREDIBILITY,
+            quality_flags=["snippet_only"],
+            fetch_error=fetch_error,
+        )
+
     async def _page_evidence(
         self,
         task: SubagentTask,
@@ -501,39 +516,17 @@ class SearchSubagent:
         A page that failed to fetch keeps its search snippet as weak evidence.
         """
         if page.fetch_error is not None:
-            snippet = str(hit_payload.get("snippet", "") if hit_payload else "").strip()
-            title = str(hit_payload.get("title", "") if hit_payload else page.title).strip() or page.url
-            await self._emit_trace(
-                progress_callback,
-                "fallback_evidence",
-                {
-                    "task_id": task.task_id,
-                    "url": page.url,
-                    "title": title,
-                    "confidence": 0.33,
-                    "fetch_error": page.fetch_error,
-                },
-            )
-            credibility_val: float = _SNIPPET_ONLY_CREDIBILITY
-            snippet_flags: list[QualityFlag] = ["snippet_only"]
-            return EvidenceRecord(
-                evidence_id=new_id(),
-                task_id=task.task_id,
-                query=task.focus,
-                search_query=hit_payload.get("query") if hit_payload else None,
+            return await self._snippet_fallback_evidence(
+                task=task,
                 requested_url=page.requested_url,
+                trace_url=page.url,
                 domain=page.domain,
-                title=title,
                 site_name=page.site_name,
-                snippet=snippet or title,
-                extracted_text=snippet or title,
-                confidence=0.33,
-                source_type="search_snippet",
-                extraction_method=_SNIPPET_FALLBACK_METHOD,
-                relevance_score=0.33,
-                credibility_score=credibility_val,
-                quality_flags=snippet_flags,
+                fallback_title=page.title,
                 fetch_error=page.fetch_error,
+                include_trace_error=True,
+                hit_payload=hit_payload,
+                progress_callback=progress_callback,
             )
 
         await self._emit_trace(
@@ -716,7 +709,7 @@ class SearchSubagent:
                 logger.warning(
                     "URL selection did not complete for %s: %s",
                     task.task_id,
-                    _report_reason(report),
+                    report_failure_reason(report),
                 )
         except ProviderRejectedError:
             raise
@@ -771,7 +764,7 @@ class SearchSubagent:
             llm_usage = collect_llm_usage(report)
             if report.status == "completed" and isinstance(report.data, _ExtractionPayload):
                 return report.data, True, llm_usage
-            reason = _report_reason(report)
+            reason = report_failure_reason(report)
             logger.warning("Extraction call did not complete for %s: %s", url, reason)
         except ProviderRejectedError:
             raise

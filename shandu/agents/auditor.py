@@ -13,10 +13,9 @@ from pydantic import BaseModel
 from ..contracts import CitationEntry, CitationVerdict, EvidenceRecord
 from ..interfaces import RuntimeExecutionLike
 from ..prompts import auditor_instructions, auditor_job
-from ..runtime.calls import ProviderRejectedError, structured_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, structured_call
 from ..runtime.costing import add_usage, collect_llm_usage
 from ..runtime.roles import role_model
-from .search_subagent import _report_reason
 
 logger = logging.getLogger(__name__)
 
@@ -43,27 +42,21 @@ _LIST_OR_QUOTE_PREFIX = re.compile(r"^\s*(?:[-*+>]|(?:\d+[.)]))\s+$")
 
 def _mask_code_and_links(line: str) -> str:
     """Replace inline code spans and markdown links (with balanced parens) with NULs."""
-    spans: list[tuple[int, int]] = [
-        (match.start(), match.end()) for match in _CODE_SPAN.finditer(line)
-    ]
-    for match in re.finditer(r"\[[^\[\]\n]*\]\(", line):
+    chars = list(line)
+    for match in _CODE_SPAN.finditer(line):
+        chars[match.start() : match.end()] = ["\x00"] * (match.end() - match.start())
+    code_masked = "".join(chars)
+    for match in re.finditer(r"\[[^\[\]\n]*\]\(", code_masked):
         depth = 1
         index = match.end()
-        while index < len(line) and depth > 0:
-            if line[index] == "(":
+        while index < len(code_masked) and depth > 0:
+            if code_masked[index] == "(":
                 depth += 1
-            elif line[index] == ")":
+            elif code_masked[index] == ")":
                 depth -= 1
             index += 1
         if depth == 0:
-            spans.append((match.start(), index))
-    if not spans:
-        return line
-    spans.sort()
-    chars = list(line)
-    for start, end in spans:
-        for index in range(start, end):
-            chars[index] = "\x00"
+            chars[match.start() : index] = ["\x00"] * (index - match.start())
     return "".join(chars)
 
 
@@ -147,8 +140,11 @@ def _cited_units(markdown: str) -> list[_Unit]:
                 # If the next sentence starts with a masked code/link span,
                 # confirm the unmasked span starts with an identifier/word
                 # rather than punctuation.
-                next_char = line[match.end()] if match.end() < len(line) else ""
-                if masked[match.end()] == "\x00" and next_char not in ("`", "["):
+                if (
+                    match.end() < len(line)
+                    and masked[match.end()] == "\x00"
+                    and line[match.end()] not in ("`", "[")
+                ):
                     continue
                 spans.append((cursor, match.end(1)))
                 cursor = match.end()
@@ -272,7 +268,7 @@ class CitationAuditor:
             calls += 1
             usage = add_usage(usage, collect_llm_usage(report))
             if report.status != "completed" or not isinstance(report.data, _AuditPayload):
-                reason = _report_reason(report)
+                reason = report_failure_reason(report)
                 logger.warning("Citation audit batch did not complete: %s", reason)
                 failures.append(reason)
                 return {}
@@ -282,17 +278,29 @@ class CitationAuditor:
                 if item.unit_id in batch_ids
             }
 
-        batches = batched(units, _UNITS_PER_BATCH)
+        tasks = [
+            asyncio.create_task(judge(batch)) for batch in batched(units, _UNITS_PER_BATCH)
+        ]
         judged: dict[int, dict[int, _Verdict]] = {}
-        for result in await asyncio.gather(*(judge(batch) for batch in batches)):
-            judged.update(result)
+        try:
+            for result in await asyncio.gather(*tasks):
+                judged.update(result)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
         lines = body.split("\n")
         verdicts: list[CitationVerdict] = []
         # Right to left, so earlier offsets on a line stay valid.
         for unit in sorted(units, key=lambda item: (item.line, item.start), reverse=True):
             unit_verdicts = judged.get(unit.unit_id, {})
-            sentence = " ".join(_MARKER.sub("", unit.text).split())
+            clean_text = unit.text
+            for start, end, _ in reversed(unit.markers):
+                clean_text = clean_text[:start] + clean_text[end:]
+            sentence = " ".join(clean_text.split())
             text = unit.text
             unit_list: list[CitationVerdict] = []
             for citation_id in unit.citation_ids:

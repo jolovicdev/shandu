@@ -168,6 +168,11 @@ class Config:
         try:
             with self._path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
+            if not isinstance(payload, dict):
+                logger.warning(
+                    "Ignoring malformed config at %s; using defaults", self._path
+                )
+                return
             runtime = payload.get("runtime")
             whole_config = (
                 isinstance(runtime, dict) and _WHOLE_CONFIG_RUNTIME_KEYS <= runtime.keys()
@@ -276,6 +281,20 @@ class Config:
             os.environ[env_name] = configured_key
             self._exported_api_keys[env_name] = configured_key
 
+    def has_api_key(self, model: str | None = None) -> bool:
+        with self._lock:
+            env_name = self.get_api_key_env_name(model)
+            if not env_name:
+                return True
+            env_value = (os.getenv(env_name) or "").strip()
+            if env_value and not _is_placeholder_api_key(env_value):
+                return True
+            if model is None or env_name == self.get_api_key_env_name():
+                configured_key = str(self.get("api", "api_key", "")).strip()
+                if configured_key and not _is_placeholder_api_key(configured_key):
+                    return True
+            return False
+
     def get(self, section: str, key: str, default: Any = None) -> Any:
         with self._lock:
             return self._config.get(section, {}).get(key, default)
@@ -284,6 +303,8 @@ class Config:
         with self._lock:
             self._overlay.setdefault(section, {})[key] = value
             self._config.setdefault(section, {})[key] = value
+            if section == "runtime" and key == "storage_dir":
+                self._normalize_storage_dir()
 
     def save(self) -> None:
         with self._lock:
@@ -303,8 +324,11 @@ class Config:
                 dir=self._path.parent, prefix=f".{self._path.name}.", suffix=".tmp"
             )
             try:
-                os.chmod(tmp_name, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), 0o600)
+                    else:
+                        os.chmod(tmp_name, 0o600)
                     handle.write(serialized)
                 os.replace(tmp_name, self._path)
                 os.chmod(self._path, 0o600)

@@ -133,6 +133,15 @@ async def _arun(runtime: RuntimeExecutionLike, worker: Any, job: Any, seconds: f
     return report
 
 
+def report_failure_reason(report: Any, label: str | None = None) -> str:
+    errors = getattr(report, "errors", None) or []
+    detail = "; ".join(str(item) for item in errors if str(item).strip())
+    if detail:
+        return detail[:300]
+    status = getattr(report, "status", "unknown")
+    return f"{label} status={status}" if label else f"status={status}"
+
+
 async def structured_call(runtime: RuntimeExecutionLike, worker: Any, job: Any) -> Any:
     return await _arun(runtime, worker, job, STRUCTURED_CALL_SECONDS)
 

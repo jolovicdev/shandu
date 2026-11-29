@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +23,7 @@ class CostTracker:
 
     def handle_event(self, event: Any) -> None:
         event_type = str(getattr(event, "type", "") or "").strip()
-        if event_type and event_type != "llm.completed":
+        if event_type != "llm.completed":
             return
 
         payload = getattr(event, "payload", {})
@@ -64,23 +65,23 @@ class CostTracker:
 
     @staticmethod
     def _to_float(value: Any) -> float | None:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        if parsed < 0:
+        if not math.isfinite(parsed) or parsed < 0:
             return None
         return parsed
 
     @staticmethod
     def _to_int(value: Any) -> int | None:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if parsed < 0:
             return None

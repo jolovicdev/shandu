@@ -4,10 +4,8 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from blackgeorge import Desk
-from blackgeorge.memory.sqlite import SQLiteMemoryStore
 import litellm
 
 from ..config import DEFAULT_MODEL, DEFAULT_STORAGE_DIR, ROLES, config
@@ -39,42 +37,30 @@ class RuntimeBootstrap:
         litellm.suppress_debug_info = True
         storage = Path(settings.storage_dir).expanduser()
         storage.mkdir(parents=True, exist_ok=True)
-        memory_path = storage / "memory.db"
-        self.memory_store = SQLiteMemoryStore(str(memory_path))
-        try:
-            self.desk = Desk(
-                model=settings.model,
-                temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
-                storage_dir=str(storage),
-                structured_output_retries=settings.structured_output_retries,
-                max_iterations=settings.max_iterations,
-                max_tool_calls=settings.max_tool_calls,
-                num_retries=settings.num_retries,
-                max_context_messages=settings.max_context_messages,
-                respect_context_window=True,
-                memory_store=self.memory_store,
-            )
-        except BaseException:
-            self.memory_store.close()
-            raise
+        self.settings.storage_dir = str(storage)
+        self.desk = Desk(
+            model=settings.model,
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens,
+            storage_dir=str(storage),
+            structured_output_retries=settings.structured_output_retries,
+            max_iterations=settings.max_iterations,
+            max_tool_calls=settings.max_tool_calls,
+            num_retries=settings.num_retries,
+            max_context_messages=settings.max_context_messages,
+            respect_context_window=True,
+        )
         try:
             self.desk.event_bus.subscribe("llm.completed", self.cost_tracker.handle_event)
         except Exception:
             logger.warning("Failed to subscribe cost tracker to llm.completed", exc_info=True)
 
     def close(self) -> None:
-        try:
-            self.desk.close()
-        finally:
-            self.memory_store.close()
+        self.desk.close()
 
     @classmethod
     def from_config(cls) -> "RuntimeBootstrap":
-        def lookup(section: str, key: str, default: Any) -> Any:
-            return config.get(section, key, default)
-
-        raw_models = lookup("api", "models", {})
+        raw_models = config.get("api", "models", {})
         role_models = (
             {
                 role: model.strip()
@@ -86,18 +72,18 @@ class RuntimeBootstrap:
         )
         return cls(
             RuntimeSettings(
-                model=str(lookup("api", "model", DEFAULT_MODEL)),
-                temperature=float(lookup("api", "temperature", 0.2)),
-                max_tokens=int(lookup("api", "max_tokens", 32768)),
-                storage_dir=str(lookup("runtime", "storage_dir", DEFAULT_STORAGE_DIR)),
+                model=str(config.get("api", "model", DEFAULT_MODEL)),
+                temperature=float(config.get("api", "temperature", 0.2)),
+                max_tokens=int(config.get("api", "max_tokens", 32768)),
+                storage_dir=str(config.get("runtime", "storage_dir", DEFAULT_STORAGE_DIR)),
                 structured_output_retries=int(
-                    lookup("runtime", "structured_output_retries", 3)
+                    config.get("runtime", "structured_output_retries", 3)
                 ),
-                max_iterations=int(lookup("runtime", "max_iterations", 12)),
-                max_tool_calls=int(lookup("runtime", "max_tool_calls", 24)),
-                num_retries=int(lookup("runtime", "num_retries", 2)),
+                max_iterations=int(config.get("runtime", "max_iterations", 12)),
+                max_tool_calls=int(config.get("runtime", "max_tool_calls", 24)),
+                num_retries=int(config.get("runtime", "num_retries", 2)),
                 max_context_messages=int(
-                    lookup("runtime", "max_context_messages", 30)
+                    config.get("runtime", "max_context_messages", 30)
                 ),
                 role_models=role_models,
             )

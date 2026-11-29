@@ -50,3 +50,20 @@ def test_cost_tracker_delta_since_baseline() -> None:
     assert delta.cost_events == 1
     assert round(delta.total_cost_usd, 3) == 0.1
     assert delta.total_tokens == 600
+
+
+def test_cost_tracker_ignores_untyped_events_and_invalid_numbers() -> None:
+    tracker = CostTracker()
+    tracker.handle_event(SimpleNamespace(type="", payload={"cost": 1.0, "total_tokens": 100}))
+    tracker.handle_event(
+        SimpleNamespace(
+            type="llm.completed",
+            payload={"cost": float("nan"), "prompt_tokens": True, "completion_tokens": float("inf")},
+        )
+    )
+
+    snap = tracker.snapshot()
+    assert snap.llm_calls == 1
+    assert snap.cost_events == 0
+    assert snap.total_cost_usd == 0.0
+    assert snap.total_tokens == 0

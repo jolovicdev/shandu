@@ -12,14 +12,13 @@ from blackgeorge.tools import Tool, tool
 from ..contracts import EvidenceRecord, ResearchBrief, ResearchRequest, SubagentTask
 from ..interfaces import SearchServiceLike, SearchSubagentLike
 from ..prompts import researcher_instructions, researcher_job
-from ..runtime.calls import ProviderRejectedError, researcher_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, researcher_call
 from ..runtime.costing import collect_llm_usage
 from ..runtime.roles import role_model
 from .search_subagent import (
     SearchSubagent,
     SearchTraceCallback,
     _dated_before,
-    _report_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +69,8 @@ class ResearcherAgent(SearchSubagent):
         provider_error: ProviderRejectedError | None = None
 
         async def run_search(service: SearchServiceLike, query: str, source: str) -> str:
+            if provider_error is not None:
+                return "Provider rejected the model call. Stop calling tools."
             if budget["searches"] <= 0:
                 return _SEARCHES_SPENT.format(**budget) if budget["reads"] > 0 else _BUDGET_SPENT
             budget["searches"] -= 1
@@ -280,7 +281,7 @@ class ResearcherAgent(SearchSubagent):
             if report.status == "completed" and isinstance(content, str) and content.strip():
                 memo = content.strip()
             else:
-                failure = _report_reason(report)
+                failure = report_failure_reason(report)
                 logger.warning("Researcher did not finish %s: %s", task.task_id, failure)
         except ProviderRejectedError:
             raise

@@ -186,7 +186,10 @@ def test_proxy_ssrf_blocks_mixed_public_and_private_dns(monkeypatch) -> None:
     from shandu.services.scrape.service import _ip_is_public, _proxy_target_blocked
 
     class MixedResolver:
-        async def resolve(self, host: str, port: int):
+        async def resolve(self, host: str, port: int, family: int = 0):
+            import socket
+
+            assert family == socket.AF_UNSPEC
             del host, port
             return [{"host": "93.184.216.34"}, {"host": "127.0.0.1"}]
 

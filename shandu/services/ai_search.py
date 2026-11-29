@@ -7,9 +7,9 @@ from blackgeorge import Job, Worker
 from ..contracts import AISearchResult, AISearchSource
 from ..interfaces import DetailLevel, RuntimeExecutionLike, ScrapeServiceLike, SearchServiceLike
 from ..prompts import aisearch_expected_output, aisearch_instructions, aisearch_job
-from ..runtime.calls import ProviderRejectedError, writer_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, writer_call
 from ..runtime.costing import collect_llm_usage
-from .scrape.service import _canonicalize_url
+from .scrape.service import canonicalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -32,18 +32,24 @@ class AISearchService:
         max_pages: int = 3,
         detail_level: DetailLevel = "standard",
     ) -> AISearchResult:
-        hits = await self._search.search(query, max_results=max(1, min(max_results, 20)))
-        urls = [hit.url for hit in hits[: max(1, min(max_pages, 10))]]
+        effective_max_results = max(1, min(max_results, 20))
+        hits = await self._search.search(query, max_results=effective_max_results)
+        unique_hits = []
+        seen_keys: set[str] = set()
+        for hit in hits:
+            key = canonicalize_url(hit.url) or hit.url
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_hits.append((key, hit))
+
+        urls = [hit.url for _, hit in unique_hits[: max(1, min(max_pages, 10))]]
         scraped_pages, scrape_missed = await self._scrape.scrape_many(urls)
         scraped_by_url = {page.requested_url: page for page in scraped_pages}
 
         sources: list[AISearchSource] = []
-        seen: set[str] = set()
-        for hit in hits:
-            if hit.url in seen:
-                continue
-            seen.add(hit.url)
-            page = scraped_by_url.get(_canonicalize_url(hit.url))
+        for key, hit in unique_hits:
+            page = scraped_by_url.get(key) or scraped_by_url.get(hit.url)
             excerpt = ""
             if page is not None and page.fetch_error is None:
                 excerpt = page.text[:1400].strip()
@@ -59,7 +65,12 @@ class AISearchService:
 
         if not sources:
             empty_stats: dict[str, object] = {"sources": 0, "scraped_pages": 0}
-            search_error = getattr(self._search, "last_error", None)
+            error_for = getattr(self._search, "last_error_for", None)
+            search_error = (
+                error_for(query, effective_max_results)
+                if callable(error_for)
+                else getattr(self._search, "last_error", None)
+            )
             if search_error:
                 empty_stats["search_error"] = search_error
             return AISearchResult(
@@ -104,9 +115,7 @@ class AISearchService:
                     sources=sources,
                     run_stats=answer_stats,
                 )
-            errors = getattr(report, "errors", None) or []
-            detail = "; ".join(str(item) for item in errors if str(item).strip())
-            reason = detail[:300] if detail else f"status={getattr(report, 'status', 'unknown')}"
+            reason = report_failure_reason(report)
             logger.warning("AI search call did not complete: %s", reason)
         except ProviderRejectedError:
             raise

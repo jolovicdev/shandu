@@ -20,6 +20,12 @@ _CREDIBLE = 0.6
 # Two claims whose word sets overlap this much state the same fact.
 _SAME_CLAIM_OVERLAP = 0.8
 _WORD = re.compile(r"[^\W_]+(?:\.[0-9]+)?")
+_SIGNED_NUMBER = re.compile(r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%?")
+_NEGATION = re.compile(
+    r"\b(?:no|not|never|none|neither|nor|without|cannot"
+    r"|(?:can|don|doesn|didn|won|isn|aren|wasn|weren|hasn|haven|hadn|shouldn|wouldn|couldn)'t)\b",
+    re.IGNORECASE,
+)
 # A shorter quote appears in almost any page, so it proves nothing.
 _MIN_QUOTE_WORDS = 4
 
@@ -65,32 +71,39 @@ def verified_claims(
 def build_findings(evidence: Iterable[EvidenceRecord]) -> list[Finding]:
     """Merge claims across pages into one finding per distinct statement."""
     findings: list[Finding] = []
-    words: list[frozenset[str]] = []
+    signatures: list[tuple[frozenset[str], tuple[str, ...], bool]] = []
     for record in evidence:
         confidence = record.credibility_score if record.credibility_score is not None else 0.4
+        site = _site_key(record) if (record.domain or record.final_url or record.requested_url) else ""
         for claim in record.claims:
             claim_words = frozenset(_WORD.findall(claim.statement.casefold()))
+            claim_nums = tuple(_SIGNED_NUMBER.findall(claim.statement))
+            claim_negated = bool(_NEGATION.search(claim.statement))
             match = next(
                 (
                     index
-                    for index, existing in enumerate(words)
+                    for index, (existing_words, existing_nums, existing_negated) in enumerate(
+                        signatures
+                    )
                     if claim_words
-                    and len(claim_words & existing) / len(claim_words | existing)
+                    and claim_nums == existing_nums
+                    and claim_negated == existing_negated
+                    and len(claim_words & existing_words) / len(claim_words | existing_words)
                     >= _SAME_CLAIM_OVERLAP
                 ),
                 None,
             )
             if match is None:
                 findings.append(Finding(statement=claim.statement))
-                words.append(claim_words)
+                signatures.append((claim_words, claim_nums, claim_negated))
                 match = len(findings) - 1
             finding = findings[match]
             if record.evidence_id not in finding.evidence_ids:
                 finding.evidence_ids.append(record.evidence_id)
             if claim.quote not in finding.quotes:
                 finding.quotes.append(claim.quote)
-            if record.domain and record.domain not in finding.domains:
-                finding.domains.append(record.domain)
+            if site and site not in finding.domains:
+                finding.domains.append(site)
             if claim.sub_question is not None and claim.sub_question not in finding.sub_questions:
                 finding.sub_questions.append(claim.sub_question)
             finding.confidence = max(finding.confidence, confidence)

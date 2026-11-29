@@ -99,12 +99,20 @@ class SearchService:
         self._inflight: dict[str, asyncio.Task[list[SearchHit]]] = {}
         self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
         self.last_error: str | None = None
-        self._errors: dict[str, str] = {}
+        self._errors: OrderedDict[str, str] = OrderedDict()
 
     def last_error_for(self, query: str, max_results: int) -> str | None:
         # last_error holds the latest outcome only; concurrent callers need
         # the error of their own query.
         return self._errors.get(self._cache_key(query, max_results))
+
+    def _set_error(self, key: str, message: str) -> str:
+        self._errors[key] = message
+        self._errors.move_to_end(key)
+        while len(self._errors) > _SEARCH_CACHE_MAX:
+            self._errors.popitem(last=False)
+        self.last_error = message
+        return message
 
     def _cache_key(self, query: str, max_results: int) -> str:
         return f"{query}:{max_results}:{self._region}:{self._safesearch}"
@@ -126,10 +134,11 @@ class SearchService:
             self._cache.popitem(last=False)
 
     async def search(self, query: str, max_results: int) -> list[SearchHit]:
+        key = self._cache_key(query, max_results)
         if self._ddgs is None and self._api is None:
+            self._set_error(key, "No search backend available")
             return []
 
-        key = self._cache_key(query, max_results)
         cached = self._get_cached(key)
         if cached is not None:
             return cached
@@ -153,13 +162,14 @@ class SearchService:
         self._errors.pop(key, None)
         async with self._search_semaphore:
             raw, backend_errors = await self._try_backends(query, max_results)
-            if not raw and backend_errors:
-                await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
+        if not raw and backend_errors:
+            await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
+            async with self._search_semaphore:
                 raw, backend_errors = await self._try_backends(query, max_results)
         if not raw:
             attempted = 1 if self._api is not None else len(_TEXT_BACKENDS)
             if len(backend_errors) == attempted:
-                self.last_error = self._errors[key] = "; ".join(backend_errors)[:300]
+                self._set_error(key, "; ".join(backend_errors)[:300])
                 logger.warning("All search backends failed for query %r", query)
             else:
                 self.last_error = None

@@ -70,7 +70,9 @@ class ApiSearchClient:
             )
             items, body, date = payload.get("results"), "content", "publishedDate"
         entries: list[Mapping[str, Any]] = []
-        for item in (items or [])[:count]:
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, Mapping):
+                continue
             text = item.get(body)
             entries.append(
                 {

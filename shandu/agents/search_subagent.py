@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from itertools import zip_longest
 from typing import Any, Literal
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse
 
 from blackgeorge import Job, Worker
 from blackgeorge.utils import new_id
@@ -39,6 +39,7 @@ from ..runtime.calls import ProviderRejectedError, report_failure_reason, struct
 from ..runtime.costing import collect_llm_usage
 from ..runtime.roles import role_model
 from ..services.findings import verified_claims
+from ..services.scrape.service import canonicalize_url
 from ..services.search import _host_matches
 
 logger = logging.getLogger(__name__)
@@ -607,21 +608,7 @@ class SearchSubagent:
             ),
         )
 
-    @staticmethod
-    def _canonicalize_url(url: str) -> str:
-        cleaned = (url or "").strip()
-        if not cleaned or not cleaned.lower().startswith(("http://", "https://")):
-            return ""
-        try:
-            parts = urlsplit(cleaned)
-        except ValueError:
-            return ""
-        scheme = parts.scheme.lower()
-        netloc = parts.netloc.lower()
-        if scheme not in ("http", "https") or not netloc:
-            return ""
-        path = parts.path or "/"
-        return urlunsplit((scheme, netloc, path, parts.query, ""))
+    _canonicalize_url = staticmethod(canonicalize_url)
 
     @staticmethod
     def _source_metadata(content_type: str | None, url: str) -> tuple[str, str]:

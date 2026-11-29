@@ -7,6 +7,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ElementTree
+from collections import OrderedDict
 from itertools import zip_longest
 from typing import Any
 
@@ -45,6 +46,8 @@ _RATE_LIMITED_RETRY_SECONDS = 2.0
 # spent (keyless OpenAlex allows about 100 searches a day), so the provider
 # sits out the wait instead of failing every query until then.
 _SPENT_RATE_LIMIT_SECONDS = 60
+_ERROR_CACHE_MAX = 256
+_ARXIV_LUCENE_SPECIAL = re.compile(r'[:"()]+')
 
 
 class _RateLimitSpent(Exception):
@@ -120,7 +123,7 @@ class ScholarlySearchService:
         self._session_loop: asyncio.AbstractEventLoop | None = None
         self._arxiv_throttle = _Throttle(_ARXIV_INTERVAL_SECONDS)
         self._pubmed_throttle = _Throttle(_PUBMED_INTERVAL_SECONDS)
-        self._errors: dict[str, str] = {}
+        self._errors: OrderedDict[str, str] = OrderedDict()
         self._resting_until: dict[str, float] = {}
 
     def last_error_for(self, query: str, max_results: int) -> str | None:
@@ -177,6 +180,9 @@ class ScholarlySearchService:
         key = f"{query}:{max_results}"
         if len(failures) == len(providers):
             self._errors[key] = "; ".join(failures)[:300]
+            self._errors.move_to_end(key)
+            while len(self._errors) > _ERROR_CACHE_MAX:
+                self._errors.popitem(last=False)
         else:
             self._errors.pop(key, None)
 
@@ -210,6 +216,13 @@ class ScholarlySearchService:
             safe_url = str(response.url.with_query(None))
             raise RuntimeError(f"HTTP {response.status}{reason} from {safe_url}")
 
+    def _throttle_for(self, url: str) -> _Throttle | None:
+        if url == _ARXIV_URL:
+            return self._arxiv_throttle
+        if url in (_PUBMED_SEARCH_URL, _PUBMED_SUMMARY_URL):
+            return self._pubmed_throttle
+        return None
+
     async def _get(self, url: str, params: dict[str, Any]) -> str:
         loop = asyncio.get_running_loop()
         if self._session is None or self._session.closed or self._session_loop is not loop:
@@ -218,31 +231,45 @@ class ScholarlySearchService:
                 headers={"User-Agent": "shandu (+https://github.com/jolovicdev/shandu)"},
             )
             self._session_loop = loop
-        async with self._session.get(url, params=params) as response:
+        session = self._session
+        throttle = self._throttle_for(url)
+        if throttle is not None:
+            await throttle.wait()
+        async with session.get(url, params=params) as response:
             if response.status != 429:
                 self._raise_for_status(response)
                 return await response.text()
-            retry_after = response.headers.get("Retry-After", "")
+            retry_after = response.headers.get("Retry-After", "").strip()
         # A Retry-After given as an HTTP date counts as a short wait; the
         # providers searched here send seconds.
-        if retry_after.isdigit() and int(retry_after) > _SPENT_RATE_LIMIT_SECONDS:
-            raise _RateLimitSpent(int(retry_after))
+        wait_seconds = _RATE_LIMITED_RETRY_SECONDS
+        if retry_after.isdigit():
+            parsed_retry = int(retry_after)
+            if parsed_retry > _SPENT_RATE_LIMIT_SECONDS:
+                raise _RateLimitSpent(parsed_retry)
+            wait_seconds = max(_RATE_LIMITED_RETRY_SECONDS, float(parsed_retry))
         # One retry covers the short rate-limit bursts these APIs return
         # under parallel tasks.
-        await asyncio.sleep(_RATE_LIMITED_RETRY_SECONDS)
-        async with self._session.get(url, params=params) as response:
+        await asyncio.sleep(wait_seconds)
+        if throttle is not None:
+            await throttle.wait()
+        async with session.get(url, params=params) as response:
+            if response.status == 429:
+                retry_after = response.headers.get("Retry-After", "").strip()
+                if retry_after.isdigit() and int(retry_after) > _SPENT_RATE_LIMIT_SECONDS:
+                    raise _RateLimitSpent(int(retry_after))
             self._raise_for_status(response)
             return await response.text()
 
     async def _search_arxiv(
         self, query: str, terms: str, max_results: int
     ) -> list[SearchHit]:
-        await self._arxiv_throttle.wait()
+        safe_terms = " ".join(_ARXIV_LUCENE_SPECIAL.sub(" ", terms).split()) or terms
         feed = ElementTree.fromstring(
             await self._get(
                 _ARXIV_URL,
                 {
-                    "search_query": f"all:{terms}",
+                    "search_query": f"all:{safe_terms}",
                     "max_results": max_results,
                     "sortBy": "relevance",
                 },
@@ -304,7 +331,6 @@ class ScholarlySearchService:
         api_key = os.getenv("NCBI_API_KEY", "").strip()
         if api_key:
             common["api_key"] = api_key
-        await self._pubmed_throttle.wait()
         found = json.loads(
             await self._get(
                 _PUBMED_SEARCH_URL,
@@ -314,9 +340,11 @@ class ScholarlySearchService:
         ids = [str(pmid) for pmid in (found.get("esearchresult") or {}).get("idlist") or []]
         if not ids:
             return []
-        await self._pubmed_throttle.wait()
         summary = json.loads(
-            await self._get(_PUBMED_SUMMARY_URL, {**common, "id": ",".join(ids)})
+            await self._get(
+                _PUBMED_SUMMARY_URL,
+                {**common, "id": ",".join(ids)},
+            )
         )
         documents = summary.get("result") or {}
         hits: list[SearchHit] = []

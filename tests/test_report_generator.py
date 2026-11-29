@@ -638,3 +638,27 @@ def test_report_service_fenced_table_grouped_provenance_bare_sources_and_reindex
     assert "Important paragraph kept [2]." in rendered.markdown
     assert "https://example.com/a%20%281%29" in rendered.markdown
     assert '"Alpha Title"' in rendered.markdown
+
+
+def test_report_strips_out_of_range_references_and_keeps_spacing_and_newlines() -> None:
+    service = ReportService()
+    md = (
+        "# Report\n\n"
+        "First claim [99][1].\n\n"
+        "[1]\n\n"
+        "[1]\n\n"
+        "| Expr | Score | Sources |\n"
+        "|---|---|---|\n"
+        "| a \\| b | 10 | [1] |\n\n"
+        "## References\n\n"
+        "- **[99]** Hallucinated source\n"
+    )
+    rendered = service.render_result(
+        ResearchRequest(query="q"),
+        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
+        _single_citation(),
+    )
+    assert "First claim [1]." in rendered.markdown
+    assert "[1]\n\n[1]" in rendered.markdown
+    assert "| a \\| b [1] | 10 |" in rendered.markdown
+    assert "Hallucinated source" not in rendered.markdown

@@ -240,3 +240,26 @@ def test_findings_unicode_merge_and_www_domain_dedup() -> None:
     matrix = coverage_matrix(brief, [ev1, ev2])
     assert matrix[0].credible_sources == 1
     assert matrix[0].strength == "moderate"
+
+
+def test_build_findings_does_not_merge_conflicting_numbers_or_negations() -> None:
+    findings = build_findings(
+        [
+            _record(
+                "e1",
+                "a.org",
+                0.9,
+                Claim(statement="Drug X reduced mortality by 15% in 2024", quote="q1"),
+                Claim(statement="Model A improves latency on long prompts", quote="q2"),
+            ),
+            _record(
+                "e2",
+                "b.org",
+                0.9,
+                Claim(statement="Drug X reduced mortality by 35% in 2024", quote="q3"),
+                Claim(statement="Model A does not improve latency on long prompts", quote="q4"),
+            ),
+        ]
+    )
+
+    assert len(findings) == 4

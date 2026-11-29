@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -141,9 +142,15 @@ class RunStore:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self._lock = threading.Lock()
 
     def run_dir(self, run_id: str) -> Path:
-        if not run_id or run_id != Path(run_id).name or run_id.startswith("."):
+        if (
+            not run_id
+            or "\x00" in run_id
+            or run_id != Path(run_id).name
+            or run_id.startswith(".")
+        ):
             raise RunNotFoundError(run_id)
         return self.root / run_id
 
@@ -181,14 +188,15 @@ class RunStore:
     def _patch_status(self, run_id: str, **fields: Any) -> None:
         """Update status.json fields; a None value removes the field."""
         path = self.run_dir(run_id) / "status.json"
-        raw = _read_json(path)
-        payload = dict(raw) if isinstance(raw, dict) else {}
-        for key, value in fields.items():
-            if value is None:
-                payload.pop(key, None)
-            else:
-                payload[key] = value
-        _write_json(path, payload)
+        with self._lock:
+            raw = _read_json(path)
+            payload = dict(raw) if isinstance(raw, dict) else {}
+            for key, value in fields.items():
+                if value is None:
+                    payload.pop(key, None)
+                else:
+                    payload[key] = value
+            _write_json(path, payload)
 
     def append_event(self, run_id: str, event: RunEvent) -> None:
         _append_jsonl(
@@ -230,21 +238,22 @@ class RunStore:
 
     def save_iteration(self, run_id: str, iteration: CompletedIteration) -> None:
         path = self.run_dir(run_id) / "iterations.json"
-        existing = _read_json(path)
-        rows = [
-            row
-            for row in (existing if isinstance(existing, list) else [])
-            if isinstance(row, dict) and row.get("iteration") != iteration.index
-        ]
-        rows.append(
-            {
-                "iteration": iteration.index,
-                "plan": iteration.plan.model_dump(mode="json"),
-                "synthesis": iteration.synthesis.model_dump(mode="json"),
-                "counters": iteration.counters,
-            }
-        )
-        _write_json(path, rows)
+        with self._lock:
+            existing = _read_json(path)
+            rows = [
+                row
+                for row in (existing if isinstance(existing, list) else [])
+                if isinstance(row, dict) and row.get("iteration") != iteration.index
+            ]
+            rows.append(
+                {
+                    "iteration": iteration.index,
+                    "plan": iteration.plan.model_dump(mode="json"),
+                    "synthesis": iteration.synthesis.model_dump(mode="json"),
+                    "counters": iteration.counters,
+                }
+            )
+            _write_json(path, rows)
 
     def save_report(
         self,
@@ -299,12 +308,16 @@ class RunStore:
                 continue
         iterations = sorted(parsed_iterations, key=lambda item: item.index)
         brief_payload = _read_json(directory / "brief.json")
+        brief: ResearchBrief | None = None
+        if isinstance(brief_payload, dict):
+            try:
+                brief = ResearchBrief.model_validate(brief_payload)
+            except ValueError:
+                brief = None
         raw_status = _read_json(directory / "status.json")
         return StoredRun(
             request=ResearchRequest.model_validate(request_payload),
-            brief=ResearchBrief.model_validate(brief_payload)
-            if isinstance(brief_payload, dict)
-            else None,
+            brief=brief,
             status=raw_status if isinstance(raw_status, dict) else {},
             evidence=evidence,
             iterations=iterations,
@@ -374,7 +387,9 @@ class RunStore:
                     query=str(request.get("query", "")),
                     status=str(status.get("status", "unknown")),
                     created_at=str(status.get("created_at", "")),
-                    citation_count=citations if isinstance(citations, int) else None,
+                    citation_count=citations
+                    if isinstance(citations, int) and not isinstance(citations, bool)
+                    else None,
                     usd_spent=float(cost)
                     if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0
                     else None,

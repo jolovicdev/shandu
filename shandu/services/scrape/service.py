@@ -7,8 +7,9 @@ import random
 import re
 import socket
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -20,19 +21,20 @@ from .constants import (
     _USER_AGENTS,
 )
 from .extraction import (
+    _decode_text_bytes,
     _detect_fetch_error,
     _error_for_status,
     _extract_html,
     _extract_links,
-    _extract_published_at,
     _guess_format,
     _parse_csv,
     _parse_docx,
+    _parse_html,
     _parse_pdf,
     _parse_plaintext,
     _parse_xlsx,
 )
-from .models import ScrapedPage, _FetchResult, _ParseError
+from .models import PageLink, ScrapedPage, _ExtractionResult, _FetchResult, _ParseError
 from .scheduler import _DomainScheduler
 
 logger = logging.getLogger(__name__)
@@ -40,7 +42,16 @@ logger = logging.getLogger(__name__)
 _PAGE_CACHE_MAX = 128
 _BLOCKED_PRIVATE_FETCH_ERROR = "blocked_private_host"
 _MAX_REDIRECT_HOPS = 5
+_MAX_RETRY_AFTER_SECONDS = 30.0
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DOC_PARSERS: dict[str, tuple[Callable[..., _ExtractionResult], bool]] = {
+    "pdf": (_parse_pdf, False),
+    "docx": (_parse_docx, False),
+    "xlsx": (_parse_xlsx, False),
+    "csv": (_parse_csv, True),
+    "txt": (_parse_plaintext, True),
+    "md": (_parse_plaintext, True),
+}
 
 
 class _PrivateAddressError(aiohttp.ClientError):
@@ -61,28 +72,32 @@ def _ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return ip.is_global
 
 
-def _record_host_is_public(value: str) -> bool:
+def _parse_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
-        return _ip_is_public(ipaddress.ip_address(value))
+        return ipaddress.ip_address(value)
     except ValueError:
         pass
     try:
-        normalized = socket.inet_ntoa(socket.inet_aton(value))
+        return ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(value)))
     except (OSError, ValueError):
-        return False
-    return _ip_is_public(ipaddress.ip_address(normalized))
+        return None
+
+
+def _record_host_is_public(value: str) -> bool:
+    ip = _parse_ip_literal(value)
+    return ip is not None and _ip_is_public(ip)
 
 
 def _literal_host_blocked(host: str) -> bool:
+    ip = _parse_ip_literal(host)
+    return ip is not None and not _ip_is_public(ip)
+
+
+def _host_of(url: str) -> str:
     try:
-        ip = ipaddress.ip_address(host)
+        return (urlsplit(url).hostname or "").lower()
     except ValueError:
-        try:
-            normalized = socket.inet_ntoa(socket.inet_aton(host))
-        except (OSError, ValueError):
-            return False
-        ip = ipaddress.ip_address(normalized)
-    return not _ip_is_public(ip)
+        return ""
 
 
 def _blocked_host_in_url(url: str) -> str | None:
@@ -90,7 +105,9 @@ def _blocked_host_in_url(url: str) -> str | None:
         host = urlsplit(url).hostname or ""
     except ValueError:
         return url
-    if host and _literal_host_blocked(host):
+    if not host:
+        return url
+    if _literal_host_blocked(host):
         return host
     return None
 
@@ -122,7 +139,7 @@ async def _proxy_target_blocked(url: str) -> bool:
     resolver = aiohttp.DefaultResolver()
     try:
         try:
-            records = await resolver.resolve(host, port)
+            records = await resolver.resolve(host, port, family=socket.AF_UNSPEC)
         except Exception:
             # This check is the only private-address guard on the proxy
             # path, so an unresolvable host is refused.
@@ -175,7 +192,7 @@ async def _read_limited_response(response: aiohttp.ClientResponse) -> bytes | No
     return data
 
 
-def _canonicalize_url(url: str) -> str:
+def canonicalize_url(url: str) -> str:
     cleaned = (url or "").strip()
     if not cleaned or not cleaned.lower().startswith(("http://", "https://")):
         return ""
@@ -184,18 +201,15 @@ def _canonicalize_url(url: str) -> str:
     except ValueError:
         return ""
     scheme = parts.scheme.lower()
-    netloc = parts.netloc.lower()
-    if scheme not in ("http", "https") or not netloc:
+    if scheme not in ("http", "https") or not parts.hostname:
         return ""
+    netloc = parts.netloc.lower()
     path = parts.path or "/"
     return urlunsplit((scheme, netloc, path, parts.query, ""))
 
 
+_canonicalize_url = canonicalize_url
 _ARXIV_ABSTRACT_URL = re.compile(r"^https?://(?:www\.)?arxiv\.org/abs/(?P<paper>[^?#]+)")
-_META_CHARSET = re.compile(
-    rb'<meta[^>]+charset\s*=\s*["\']?\s*([A-Za-z0-9._-]+)',
-    re.IGNORECASE,
-)
 
 
 def _fulltext_url(url: str) -> str:
@@ -207,32 +221,27 @@ def _fulltext_url(url: str) -> str:
 
 
 def _safe_decode(data: bytes, charset: str | None) -> str:
-    if charset:
-        try:
-            return data.decode(charset, errors="replace")
-        except LookupError:
-            pass
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    meta = _META_CHARSET.search(data[:4096])
-    if meta:
-        declared = meta.group(1).decode("ascii", errors="ignore").strip()
-        if declared:
-            try:
-                return data.decode(declared, errors="replace")
-            except LookupError:
-                pass
-    try:
-        import chardet
+    return _decode_text_bytes(data, charset, inspect_html_meta=True)
 
-        detected = chardet.detect(data[:32768]).get("encoding")
-        if detected:
-            return data.decode(detected, errors="replace")
-    except Exception:
-        pass
-    return data.decode("utf-8", errors="replace")
+
+def _extract_html_page(html: str, final_url: str) -> tuple[_ExtractionResult, list[PageLink]]:
+    document = _parse_html(html)
+    result = _extract_html(html, document=document)
+    links = _extract_links(html, final_url, document=document)
+    return result, links
+
+
+def _parse_retry_after(header: str | None) -> float | None:
+    text = (header or "").strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        return None
+    if seconds <= 0:
+        return None
+    return min(seconds, _MAX_RETRY_AFTER_SECONDS)
 
 
 class ScrapeService:
@@ -251,13 +260,12 @@ class ScrapeService:
         self._session: aiohttp.ClientSession | None = None
         self._session_loop: asyncio.AbstractEventLoop | None = None
         self._headers = dict(_HEADERS)
-        self._headers["User-Agent"] = _USER_AGENTS[0]
 
     async def scrape_many(self, urls: list[str]) -> tuple[list[ScrapedPage], int]:
         normalized: list[str] = []
         seen: set[str] = set()
         for raw in urls:
-            url = _canonicalize_url(raw)
+            url = canonicalize_url(raw)
             if not url or url in seen:
                 continue
             seen.add(url)
@@ -270,13 +278,15 @@ class ScrapeService:
             if isinstance(result, ScrapedPage):
                 pages.append(result)
             elif isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
                 pages.append(
                     ScrapedPage(
                         requested_url=url,
                         url=url,
                         title=url,
                         text="",
-                        domain=urlparse(url).netloc,
+                        domain=_host_of(url),
                         fetch_error="scrape_failed",
                     )
                 )
@@ -288,18 +298,14 @@ class ScrapeService:
         url: str,
         session: aiohttp.ClientSession | None = None,
     ) -> ScrapedPage:
-        normalized_url = _canonicalize_url(url)
+        normalized_url = canonicalize_url(url)
         if not normalized_url:
-            try:
-                bad_domain = urlparse(url).netloc or ""
-            except ValueError:
-                bad_domain = ""
             return ScrapedPage(
                 requested_url=url,
                 url=url,
                 title=url,
                 text="",
-                domain=bad_domain,
+                domain=_host_of(url),
                 fetch_error="scrape_failed",
             )
 
@@ -359,11 +365,15 @@ class ScrapeService:
         result = await self._fetch_one(url, session, attempt)
         max_attempts = (
             min(2, self._max_attempts)
-            if result.fetch_error == "timeout"
+            if result.page.fetch_error == "timeout"
             else self._max_attempts
         )
         if result.retryable and attempt < max_attempts - 1:
-            delay = self._backoff_delay(attempt)
+            delay = (
+                result.retry_after
+                if result.retry_after is not None
+                else self._backoff_delay(attempt)
+            )
             await asyncio.sleep(delay)
             return await self._scrape_with_retry(url, session, attempt + 1)
         return result.page
@@ -398,10 +408,13 @@ class ScrapeService:
         attempt: int,
         hop: int,
     ) -> _FetchResult | str:
-        domain = urlparse(request_url).netloc
+        domain = _host_of(request_url)
 
         def _error_page(
-            fetch_error: str, status: int | None = None, retryable: bool = False
+            fetch_error: str,
+            status: int | None = None,
+            retryable: bool = False,
+            retry_after: float | None = None,
         ) -> _FetchResult:
             return _FetchResult(
                 ScrapedPage(
@@ -413,9 +426,8 @@ class ScrapeService:
                     fetch_error=fetch_error,
                     http_status=status,
                 ),
-                status=status,
-                fetch_error=fetch_error,
                 retryable=retryable,
+                retry_after=retry_after,
             )
 
         if _blocked_host_in_url(request_url) is not None:
@@ -450,7 +462,7 @@ class ScrapeService:
                             location = response.headers.get("location", "")
                             try:
                                 next_url = (
-                                    _canonicalize_url(urljoin(request_url, location))
+                                    canonicalize_url(urljoin(request_url, location))
                                     if location
                                     else ""
                                 )
@@ -462,7 +474,17 @@ class ScrapeService:
 
                         if status in _RETRYABLE_STATUSES:
                             self._domain_scheduler.bump_backoff(domain)
-                            return _error_page(_error_for_status(status), status, retryable=True)
+                            retry_after = (
+                                _parse_retry_after(response.headers.get("Retry-After"))
+                                if status == 429
+                                else None
+                            )
+                            return _error_page(
+                                _error_for_status(status),
+                                status,
+                                retryable=True,
+                                retry_after=retry_after,
+                            )
 
                         if status >= 400:
                             return _error_page(_error_for_status(status), status, retryable=False)
@@ -470,7 +492,7 @@ class ScrapeService:
                         self._domain_scheduler.reset_backoff(domain)
 
                         content_type = response.headers.get("content-type", "").lower()
-                        final_url = _canonicalize_url(str(response.url)) or request_url
+                        final_url = canonicalize_url(str(response.url)) or request_url
                         fmt = _guess_format(final_url, content_type)
 
                         if fmt == "html":
@@ -478,16 +500,12 @@ class ScrapeService:
                             if data is None:
                                 return _error_page("non_text_content", status, retryable=False)
                             html = _safe_decode(data, getattr(response, "charset", None))
-                            result = await asyncio.to_thread(_extract_html, html)
-                            published_at = result.published_at or await asyncio.to_thread(
-                                _extract_published_at, html
+                            result, links = await asyncio.to_thread(
+                                _extract_html_page, html, final_url
                             )
-                            fetch_error: str | None
+                            fetch_error = _detect_fetch_error(html, result.text)
                             if not result.text.strip():
-                                fetch_error = _detect_fetch_error(html, result.text) or "empty_content"
-                            else:
-                                fetch_error = _detect_fetch_error(html, result.text)
-                            links = await asyncio.to_thread(_extract_links, html, final_url)
+                                fetch_error = fetch_error or "empty_content"
                             page = ScrapedPage(
                                 requested_url=url,
                                 url=final_url,
@@ -495,124 +513,44 @@ class ScrapeService:
                                 text=result.text,
                                 blocks=result.blocks,
                                 links=links,
-                                domain=urlparse(final_url).netloc,
+                                domain=_host_of(final_url),
                                 site_name=result.site_name,
-                                published_at=published_at,
+                                published_at=result.published_at,
                                 content_type=content_type,
                                 fetch_error=fetch_error,
                                 http_status=status,
                             )
-                            return _FetchResult(page, status, fetch_error, retryable=False)
+                            return _FetchResult(page, retryable=False)
 
-                        if fmt == "":
+                        parser_spec = _DOC_PARSERS.get(fmt)
+                        if parser_spec is None:
                             return _error_page("non_text_content", status, retryable=False)
 
-                        if fmt == "pdf":
-                            data = await _read_limited_response(response)
-                            if data is None:
-                                return _error_page("non_text_content", status, retryable=False)
-                            try:
-                                result = await asyncio.to_thread(_parse_pdf, data)
-                            except _ParseError as exc:
-                                return _error_page(exc.fetch_error, status, retryable=False)
-                            page = ScrapedPage(
-                                requested_url=url,
-                                url=final_url,
-                                title=result.title or final_url,
-                                text=result.text,
-                                blocks=result.blocks,
-                                domain=urlparse(final_url).netloc,
-                                published_at=result.published_at,
-                                content_type=content_type,
-                                http_status=status,
-                            )
-                            return _FetchResult(page, status, None, retryable=False)
-
-                        if fmt == "docx":
-                            data = await _read_limited_response(response)
-                            if data is None:
-                                return _error_page("non_text_content", status, retryable=False)
-                            try:
-                                result = await asyncio.to_thread(_parse_docx, data)
-                            except _ParseError as exc:
-                                return _error_page(exc.fetch_error, status, retryable=False)
-                            page = ScrapedPage(
-                                requested_url=url,
-                                url=final_url,
-                                title=result.title or final_url,
-                                text=result.text,
-                                blocks=result.blocks,
-                                domain=urlparse(final_url).netloc,
-                                content_type=content_type,
-                                http_status=status,
-                            )
-                            return _FetchResult(page, status, None, retryable=False)
-
-                        if fmt == "xlsx":
-                            data = await _read_limited_response(response)
-                            if data is None:
-                                return _error_page("non_text_content", status, retryable=False)
-                            try:
-                                result = await asyncio.to_thread(_parse_xlsx, data)
-                            except _ParseError as exc:
-                                return _error_page(exc.fetch_error, status, retryable=False)
-                            page = ScrapedPage(
-                                requested_url=url,
-                                url=final_url,
-                                title=result.title or final_url,
-                                text=result.text,
-                                blocks=result.blocks,
-                                domain=urlparse(final_url).netloc,
-                                content_type=content_type,
-                                http_status=status,
-                            )
-                            return _FetchResult(page, status, None, retryable=False)
-
-                        if fmt == "csv":
-                            data = await _read_limited_response(response)
-                            if data is None:
-                                return _error_page("non_text_content", status, retryable=False)
-                            try:
+                        data = await _read_limited_response(response)
+                        if data is None:
+                            return _error_page("non_text_content", status, retryable=False)
+                        parser, takes_charset = parser_spec
+                        try:
+                            if takes_charset:
                                 result = await asyncio.to_thread(
-                                    _parse_csv, data, getattr(response, "charset", None)
+                                    parser, data, getattr(response, "charset", None)
                                 )
-                            except _ParseError as exc:
-                                return _error_page(exc.fetch_error, status, retryable=False)
-                            page = ScrapedPage(
-                                requested_url=url,
-                                url=final_url,
-                                title=result.title or final_url,
-                                text=result.text,
-                                blocks=result.blocks,
-                                domain=urlparse(final_url).netloc,
-                                content_type=content_type,
-                                http_status=status,
-                            )
-                            return _FetchResult(page, status, None, retryable=False)
-
-                        if fmt in ("txt", "md"):
-                            data = await _read_limited_response(response)
-                            if data is None:
-                                return _error_page("non_text_content", status, retryable=False)
-                            try:
-                                result = await asyncio.to_thread(
-                                    _parse_plaintext, data, getattr(response, "charset", None)
-                                )
-                            except _ParseError as exc:
-                                return _error_page(exc.fetch_error, status, retryable=False)
-                            page = ScrapedPage(
-                                requested_url=url,
-                                url=final_url,
-                                title=result.title or final_url,
-                                text=result.text,
-                                blocks=result.blocks,
-                                domain=urlparse(final_url).netloc,
-                                content_type=content_type,
-                                http_status=status,
-                            )
-                            return _FetchResult(page, status, None, retryable=False)
-
-                        return _error_page("non_text_content", status, retryable=False)
+                            else:
+                                result = await asyncio.to_thread(parser, data)
+                        except _ParseError as exc:
+                            return _error_page(exc.fetch_error, status, retryable=False)
+                        page = ScrapedPage(
+                            requested_url=url,
+                            url=final_url,
+                            title=result.title or final_url,
+                            text=result.text,
+                            blocks=result.blocks,
+                            domain=_host_of(final_url),
+                            published_at=result.published_at,
+                            content_type=content_type,
+                            http_status=status,
+                        )
+                        return _FetchResult(page, retryable=False)
 
                 except asyncio.TimeoutError:
                     logger.warning(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import os
 import time
@@ -105,9 +106,10 @@ def play(console: Console, keep: bool = False) -> None:
     with Live(console=console, auto_refresh=False, transient=not keep) as live:
         for index in range(frames + 1):
             live.update(frame(index / _FPS), refresh=True)
-            delay = started + (index + 1) / _FPS - time.perf_counter()
-            if delay > 0:
-                time.sleep(delay)
+            if index < frames:
+                delay = started + (index + 1) / _FPS - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
 
 
 def frame(t: float) -> Text:
@@ -188,17 +190,12 @@ def _half_blocks(canvas: Canvas, edge: bool = False) -> list[Text]:
     return rows
 
 
-_STYLES: dict[tuple[RGB | None, RGB | None], Style] = {}
-
-
+@lru_cache(maxsize=256)
 def _style(color: RGB | None, background: RGB | None) -> Style:
-    key = (color, background)
-    if key not in _STYLES:
-        _STYLES[key] = Style(
-            color=_hex(color) if color else None,
-            bgcolor=_hex(background) if background else None,
-        )
-    return _STYLES[key]
+    return Style(
+        color=_hex(color) if color else None,
+        bgcolor=_hex(background) if background else None,
+    )
 
 
 def _hex(color: RGB) -> str:

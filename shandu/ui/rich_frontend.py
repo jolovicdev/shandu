@@ -24,7 +24,7 @@ from rich.theme import Theme
 from ..contracts import AISearchResult, ResearchRequest, ResearchRunResult, RunEvent
 from ..services.run_store import RunSummary
 from . import intro
-from .formatting import audit_summary
+from .formatting import audit_summary, event_reason, metric_text, rewrite_task_label
 
 # Long-form markdown is unreadable at full terminal width; cap the measure.
 _READING_WIDTH = 88
@@ -45,20 +45,6 @@ _PENDING = "#6e747e"
 _LINE = "#4b515c"
 _CODE = "#8394ad"
 _GOLD = "#b5892b"
-
-# The metrics an event line shows, worded as the GUI's event feed words them.
-# Every other metric shows only with --verbose.
-_METRIC_LABELS = {
-    "sub_questions": "sub-questions",
-    "tasks": "subagents",
-    "hits": "results",
-    "candidates": "candidates",
-    "url_count": "pages to read",
-    "scraped": "pages read",
-    "evidence": "evidence",
-    "citations": "sources",
-    "report_words": "words",
-}
 
 # Trace events that announce a query, scrape or page read. The completion line
 # carries the same query or URL and the result, so only --verbose shows both.
@@ -108,21 +94,6 @@ _PHASE_NOTES = {
     "write": "Writing the report",
     "audit": "Checking each citation against its source",
 }
-# Fetch errors as an event line words them.
-_FETCH_ERRORS = {
-    "blocked_403": "blocked (403)",
-    "login_required": "login required",
-    "paywall": "paywalled",
-    "captcha": "behind a captcha",
-    "empty_content": "empty page",
-    "empty_js_shell": "needs JavaScript",
-    "error_page": "error page",
-    "timeout": "timed out",
-    "scrape_failed": "could not load",
-    "pdf_parse_failed": "unreadable PDF",
-    "non_text_content": "not text",
-}
-_REASON_LIMIT = 160
 # A dot that breathes in and out marks the step under way.
 _PULSE = ("·", "•", "●", "●", "•", "·")
 
@@ -139,12 +110,6 @@ _AUDIT_STYLES = (
     ("unchecked", "panel"),
 )
 _BAR_WIDTH = 24
-
-
-def _metric_text(metrics: dict[str, Any]) -> str:
-    return " · ".join(
-        f"{label} {metrics[key]}" for key, label in _METRIC_LABELS.items() if key in metrics
-    )
 
 
 def _local_time(stamp: str) -> str:
@@ -220,7 +185,9 @@ class _Card(Live):
     through the card.
     """
 
-    _moved: list[logging.StreamHandler[Any]] = []
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._moved: list[logging.StreamHandler[Any]] = []
 
     def start(self, refresh: bool = False) -> None:
         super().start(refresh)
@@ -241,6 +208,7 @@ class _Card(Live):
     def stop(self) -> None:
         for handler in self._moved:
             handler.setStream(sys.__stderr__)
+        self._moved.clear()
         super().stop()
 
 
@@ -281,7 +249,7 @@ class RunSnapshot:
     iteration: int = 0
     metrics: dict[str, Any] = field(default_factory=dict)
     events: list[RunEvent] = field(default_factory=list)
-    subagents: dict[str, str] = field(default_factory=dict)
+    subagents: dict[tuple[int, str], str] = field(default_factory=dict)
     # Keyed by iteration too: a planner may number each iteration's tasks afresh.
     tasks: dict[tuple[int, str], TaskProgress] = field(default_factory=dict)
     # The step under way: one of _PHASES, or "done".
@@ -300,7 +268,8 @@ class RunSnapshot:
         with self.lock:
             self.events.append(event)
             self.current_stage = event.stage
-            self.iteration = event.iteration or self.iteration
+            if event.iteration is not None:
+                self.iteration = event.iteration
             if event.metrics:
                 self.metrics.update(event.metrics)
             # The first event carries the id in its metrics; the last, in its payload.
@@ -309,22 +278,23 @@ class RunSnapshot:
                 self.run_id = str(run_id)
             task_id = str(event.payload.get("task_id", "")).strip()
             if task_id:
-                self.subagent(task_id)
+                self.subagent(task_id, self.iteration)
             phase = self.phase
             self._advance(event, task_id)
             if self.phase != phase:
                 self.phase_started = time.monotonic()
 
-    def subagent(self, task_id: str) -> str:
+    def subagent(self, task_id: str, iteration: int | None = None) -> str:
         """The label for a task, numbered by arrival across the whole run."""
-        return self.subagents.setdefault(task_id, f"Subagent {len(self.subagents) + 1}")
+        key = (self.iteration if iteration is None else iteration, task_id)
+        return self.subagents.setdefault(key, f"Subagent {len(self.subagents) + 1}")
 
     def _advance(self, event: RunEvent, task_id: str) -> None:
         metrics, payload = event.metrics, event.payload
         if task_id:
             task = self.tasks.setdefault(
                 (self.iteration, task_id),
-                TaskProgress(label=self.subagent(task_id), iteration=self.iteration),
+                TaskProgress(label=self.subagent(task_id, self.iteration), iteration=self.iteration),
             )
             task.focus = task.focus or str(payload.get("focus", "")).strip()
             trace = metrics.get("trace_type")
@@ -348,9 +318,13 @@ class RunSnapshot:
                     task.state = "done"
             self.phase = "synthesize"
         elif event.stage == "synthesize":
-            last = self.iteration + 1 >= self.request.max_iterations
-            self.phase = "cite" if last else "plan"
-            if not last:
+            stopped = (
+                self.iteration + 1 >= self.request.max_iterations
+                or "max_cost_usd" in metrics
+                or bool(payload.get("stop_reason"))
+            )
+            self.phase = "cite" if stopped else "plan"
+            if not stopped:
                 self.round = self.iteration + 1
         elif event.stage == "cite":
             self.phase = "write"
@@ -449,10 +423,6 @@ class ShanduUI:
             Padding(Constrain(body, _CARD_WIDTH - 2), (0, 0, 1, 2)),
         )
 
-    def _lockup(self) -> RenderableType:
-        """The flag at rest, each band beside one line of the name."""
-        return _Lockup()
-
     def header(self, question: str, details: list[str]) -> RenderableType:
         """The question a command works on, then the settings it runs under."""
         labels = [
@@ -461,7 +431,7 @@ class ShanduUI:
         ]
         return Padding(
             Group(
-                self._lockup(),
+                _Lockup(),
                 Text(""),
                 Constrain(Text(question, style="title"), _CARD_WIDTH),
                 Constrain(_Details(labels), _CARD_WIDTH),
@@ -483,7 +453,7 @@ class ShanduUI:
         """
         parts: list[RenderableType] = []
         if with_mark:
-            parts += [self._lockup(), Text("")]
+            parts += [_Lockup(), Text("")]
         if notice is not None:
             parts += [notice, Text("")]
         for title, commands in sections:
@@ -548,8 +518,8 @@ class ShanduUI:
         message = event.message
         task_id = str(event.payload.get("task_id", "")).strip()
         if task_id:
-            label = snapshot.subagent(task_id)
-            message = message.replace(f"Task {task_id}", label).replace(task_id, label)
+            label = snapshot.subagent(task_id, event.iteration)
+            message = rewrite_task_label(message, task_id, label)
         line = Text()
         line.append(datetime.now().strftime("%H:%M:%S "), style="muted")
         line.append(event.stage.ljust(_STAGE_WIDTH), style=_STAGE_STYLES.get(event.stage, "label"))
@@ -569,18 +539,11 @@ class ShanduUI:
                 ),
             ]
         else:
-            details = [_metric_text(event.metrics)]
+            details = [metric_text(event.metrics)]
         # The reason goes first: a terminal line is cropped at its end, and a
         # provider's error can span lines.
-        reason = " ".join(
-            str(event.payload.get("error") or event.payload.get("reason") or "").split()
-        )
-        fetch_error = str(event.payload.get("fetch_error") or "")
-        reason = reason or _FETCH_ERRORS.get(fetch_error, fetch_error.replace("_", " "))
-        if len(reason) > _REASON_LIMIT:
-            reason = reason[: _REASON_LIMIT - 1] + "…"
         details += [
-            reason,
+            event_reason(event.payload),
             f'"{" ".join(query.split())}"' if query else "",
             str(event.payload.get("url", "")).strip(),
         ]
@@ -615,12 +578,14 @@ class ShanduUI:
         """
         return _Card(
             console=console,
-            get_renderable=lambda: self.progress(snapshot),
-            refresh_per_second=10,
+            get_renderable=lambda: self.progress(snapshot, console),
+            refresh_per_second=5,
             transient=True,
         )
 
-    def progress(self, snapshot: RunSnapshot) -> RenderableType:
+    def progress(
+        self, snapshot: RunSnapshot, console: Console | None = None
+    ) -> RenderableType:
         with snapshot.lock:
             phase = snapshot.phase
             phase_started = snapshot.phase_started
@@ -696,9 +661,10 @@ class ShanduUI:
             title = "Finishing"
         else:
             title = f"Iteration {shown_round + 1} of {snapshot.request.max_iterations}"
+        target_width = (console or self.console).width
         aside = (
             Text.assemble(("Ctrl+C stops and keeps progress   ", "pending"), (_clock(elapsed), "label"))
-            if self.console.width >= 62
+            if target_width >= 62
             else Text(_clock(elapsed), style="label")
         )
         return Group(Text(""), self._section(title, Group(*body), aside))
@@ -792,7 +758,11 @@ class ShanduUI:
         usd_spent = stats.get("usd_spent")
         if isinstance(usd_spent, (int, float)) and float(usd_spent) > 0:
             cost = f"${float(usd_spent):.4f}"
-            if coverage == "partial":
+            if (
+                coverage == "partial"
+                and isinstance(metered_calls, int)
+                and isinstance(model_calls, int)
+            ):
                 cost = f"at least {cost} · {metered_calls} of {model_calls} model calls metered"
             row("USD spent", cost, "number")
 
@@ -854,6 +824,3 @@ class ShanduUI:
 
     def warning(self, message: str) -> Text:
         return Text.assemble(("! ", "warn"), (message, "accent"))
-
-    def error(self, message: str) -> Text:
-        return Text.assemble(("✗ ", "danger"), (message, "accent"))

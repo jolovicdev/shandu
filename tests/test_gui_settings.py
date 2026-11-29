@@ -110,3 +110,16 @@ def test_gradio_save_action_clears_key_and_syncs_env(monkeypatch) -> None:
     assert env_update["value"] == ""
     assert env_update["placeholder"] == "OPENAI_API_KEY"
     assert key_value == ""
+
+
+def test_switching_provider_without_new_key_clears_previous_saved_key(monkeypatch) -> None:
+    store = _isolate_config(monkeypatch)
+    monkeypatch.setattr(settings, "reset_bootstrap", lambda: None)
+    settings.save_configuration(**{**_ARGS, "api_key_value": "sk-deepseek-secret"})
+    assert store[("api", "api_key")] == "sk-deepseek-secret"
+
+    settings.save_configuration(
+        **{**_ARGS, "model": "openai/gpt-5", "api_key_env": "", "api_key_value": ""}
+    )
+    assert store[("api", "api_key")] == ""
+    assert settings._clamped_int(float("inf"), 10, 1, 20) == 10

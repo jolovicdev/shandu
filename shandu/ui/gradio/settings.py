@@ -47,16 +47,18 @@ def load_defaults() -> GuiDefaults:
     return GuiDefaults(
         model=model,
         api_key_env=str(config.get("api", "api_key_env", "")),
-        temperature=float(config.get("api", "temperature", 0.2)),
-        max_tokens=int(config.get("api", "max_tokens", 32768)),
-        max_iterations=int(config.get("orchestration", "max_iterations", 2)),
-        parallelism=int(config.get("orchestration", "parallelism", 3)),
+        temperature=_clamped_float(config.get("api", "temperature", 0.2), 0.2, 0.0, 2.0),
+        max_tokens=_clamped_int(config.get("api", "max_tokens", 32768), 32768, 1),
+        max_iterations=_clamped_int(config.get("orchestration", "max_iterations", 2), 2, 1, 8),
+        parallelism=_clamped_int(config.get("orchestration", "parallelism", 3), 3, 1, 8),
         detail_level=str(config.get("orchestration", "detail_level", "auto")),
         depth_policy=str(config.get("orchestration", "depth_policy", "adaptive")),
-        max_results_per_query=int(
-            config.get("orchestration", "max_results_per_query", 8)
+        max_results_per_query=_clamped_int(
+            config.get("orchestration", "max_results_per_query", 8), 8, 1, 20
         ),
-        max_pages_per_task=int(config.get("orchestration", "max_pages_per_task", 6)),
+        max_pages_per_task=_clamped_int(
+            config.get("orchestration", "max_pages_per_task", 6), 6, 1, 10
+        ),
     )
 
 
@@ -90,10 +92,12 @@ def _clamped_int(value: object, default: int, low: int, high: int | None = None)
     if isinstance(value, bool) or value is None:
         return default
     try:
-        parsed = int(float(str(value)))
+        raw = float(str(value))
     except ValueError:
         return default
-    parsed = max(low, parsed)
+    if not math.isfinite(raw):
+        return default
+    parsed = max(low, int(raw))
     return min(high, parsed) if high is not None else parsed
 
 
@@ -110,17 +114,23 @@ def save_configuration(
     max_results_per_query: object,
     max_pages_per_task: object,
 ) -> str:
+    previous_model = str(config.get("api", "model", ""))
+    previous_env = str(config.get("api", "api_key_env", "")).strip() or infer_api_key_env_name(
+        previous_model
+    )
     model_text = str(model or "").strip() or DEFAULT_MODEL
     env_text = str(api_key_env or "").strip()
     key_text = str(api_key_value or "").strip()
 
-    env_text = api_key_env_to_keep(env_text, str(config.get("api", "model", "")), model_text)
+    env_text = api_key_env_to_keep(env_text, previous_model, model_text)
     resolved_env = env_text or infer_api_key_env_name(model_text)
     runtime_before = _runtime_snapshot()
     config.set("api", "model", model_text)
     config.set("api", "api_key_env", env_text)
     if key_text:
         config.set("api", "api_key", key_text)
+    elif resolved_env != previous_env:
+        config.set("api", "api_key", "")
     config.set("api", "temperature", _clamped_float(temperature, 0.2, 0.0, 2.0))
     config.set("api", "max_tokens", _clamped_int(max_tokens, 32768, 1))
     config.set("orchestration", "max_iterations", _clamped_int(max_iterations, 2, 1, 8))
@@ -148,8 +158,3 @@ def save_configuration(
     return (
         f"Saved. Model {model_text}; no API key yet. Paste one above or set {resolved_env}."
     )
-
-
-_resolved_detail_level = resolved_detail_level
-_resolved_depth_policy = resolved_depth_policy
-_save_configuration = save_configuration

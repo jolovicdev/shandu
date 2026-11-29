@@ -441,3 +441,21 @@ def test_event_line_words_why_a_page_was_not_read() -> None:
     )
 
     assert "blocked (403)" in ui.event_line(event, snapshot).plain
+
+
+def test_snapshot_advances_to_cite_on_early_stop_and_summary_avoids_none_counts() -> None:
+    ui = ShanduUI(console=Console(record=True, width=120))
+    snapshot = ui.new_snapshot(ResearchRequest(query="q", max_iterations=4), model="m")
+    snapshot.apply(
+        RunEvent(
+            stage="synthesize",
+            message="Cost budget reached; writing the report",
+            iteration=0,
+            metrics={"usd_spent": 0.5, "max_cost_usd": 0.5},
+        )
+    )
+    assert snapshot.phase == "cite"
+
+    text = _summary_text(cost_coverage="partial", usd_spent=0.05)
+    assert "$0.0500" in text
+    assert "None of None" not in text

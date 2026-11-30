@@ -462,6 +462,40 @@ def test_marker_passes_leave_fenced_code_byte_for_byte(code) -> None:
     assert "Claim [1]." in rendered
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "1. Configure the cache:\n\n    ```python\n    cache = layers[0]\n    sizes = [1]\n    ```",
+        "- Nested:\n\n      ~~~\n      cache = layers[0]\n      sizes = [1]\n      ~~~",
+        "> ```python\n> cache = layers[0]\n> sizes = [1]\n> ```",
+    ],
+)
+def test_marker_passes_leave_fences_in_lists_and_quotes_byte_for_byte(code) -> None:
+    citations = [
+        CitationEntry(
+            citation_id=number,
+            evidence_ids=[f"e{number}"],
+            url=f"https://example.com/{number}",
+            title=f"Source {number}",
+            publisher="example.com",
+            accessed_at="2026-02-21",
+        )
+        for number in (1, 2)
+    ]
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=f"# Report\n\nClaim [2].\n\n{code}\n",
+    )
+
+    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+
+    assert code in rendered.markdown
+    assert "Claim [1]." in rendered.markdown
+    assert [entry.url for entry in rendered.citations] == ["https://example.com/2"]
+
+
 def test_marker_passes_leave_inline_code_and_intervals_untouched() -> None:
     service = ReportService()
     request = ResearchRequest(query="q")

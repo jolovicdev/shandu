@@ -291,6 +291,24 @@ def test_cited_units_ignore_code_and_links_and_keep_trailing_markers() -> None:
     ]
 
 
+def test_cited_units_skip_fences_in_lists_and_quotes() -> None:
+    body = (
+        "Caching halves latency [1].\n\n"
+        "1. Configure the cache:\n\n"
+        "    ```python\n"
+        "    sizes = [2]\n"
+        "    ```\n\n"
+        "> ```\n"
+        "> x = values[3]\n"
+        "> ```\n\n"
+        "Memory fell too [4]."
+    )
+
+    units = _cited_units(body)
+
+    assert [unit.citation_ids for unit in units] == [(1,), (4,)]
+
+
 def test_audit_never_edits_code_that_looks_like_a_marker() -> None:
     report = "Intro claim [2].\n\nUse `data[2]` as shown [2].\n\n## References\n\n- [2] x"
 

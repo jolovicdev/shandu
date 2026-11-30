@@ -16,6 +16,7 @@ from ..prompts import auditor_instructions, auditor_job
 from ..runtime.calls import ProviderRejectedError, report_failure_reason, structured_call
 from ..runtime.costing import add_usage, collect_llm_usage
 from ..runtime.roles import role_model
+from ..services.report import FENCE_LINE
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,6 @@ _ABBREVIATION = re.compile(
     re.IGNORECASE,
 )
 _CODE_SPAN = re.compile(r"(`+).+?\1")
-_FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _LIST_OR_QUOTE_PREFIX = re.compile(r"^\s*(?:[-*+>]|(?:\d+[.)]))\s+$")
 
 
@@ -113,7 +113,7 @@ def _cited_units(markdown: str) -> list[_Unit]:
     fence_len = 0
     for line_index, line in enumerate(markdown.split("\n")):
         stripped = line.strip()
-        fence_match = _FENCE_OPEN.match(line)
+        fence_match = FENCE_LINE.match(line)
         if fence_match:
             marker, info = fence_match.group(1), fence_match.group(2)
             if fence_char:

@@ -14,6 +14,12 @@ from .run_store import default_run_store
 # token carries no brackets, pipes, or markdown structure the passes scan for.
 _PROTECTED_TEMPLATE = "\x00shandu-protected-{}:\x00"
 
+# A line that opens or closes a fenced code block. A fence inside a list item
+# sits at the item's indentation, which can run past three spaces, and one in
+# a block quote follows its ">" marks. The citation auditor shares this so both
+# passes see the same code as code.
+FENCE_LINE = re.compile(r"^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})(.*)$")
+
 # Inline code spans pair identical backtick runs; the backreference keeps
 # double-backtick spans containing single backticks intact.
 _CODE_SPAN_PATTERN = re.compile(r"(?P<ticks>`+)(?P<body>.+?)(?P=ticks)")
@@ -335,11 +341,10 @@ class ReportService:
         fence: list[str] = []
         fence_char = ""
         fence_len = 0
-        fence_pattern = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
         for line in markdown.splitlines(keepends=True):
             line_body = line.rstrip("\r\n")
             line_end = line[len(line_body) :]
-            fence_match = fence_pattern.match(line_body)
+            fence_match = FENCE_LINE.match(line_body)
             if fence_match:
                 marker, info = fence_match.group(1), fence_match.group(2)
                 if fence_char:

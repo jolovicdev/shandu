@@ -844,6 +844,23 @@ def test_extract_links_leads_with_other_hosts_and_skips_site_chrome() -> None:
     ]
 
 
+def test_extract_links_resolve_against_the_base_href() -> None:
+    from shandu.services.scrape.extraction import _extract_links
+
+    html = """<html><head><base href="/"></head><body><main>
+    <a href="papers/a.pdf">The cited paper</a>
+    <a href="https://cdn.example.com/b.pdf">Mirror of the paper</a>
+    </main></body></html>"""
+
+    links = _extract_links(html, "https://example.com/blog/2024/post")
+
+    # The split into other hosts and this one is still by the page's host.
+    assert [link.url for link in links] == [
+        "https://cdn.example.com/b.pdf",
+        "https://example.com/papers/a.pdf",
+    ]
+
+
 def test_malformed_urls_do_not_crash_scrape_links_or_contracts() -> None:
     from shandu.contracts import ResearchRequest
     from shandu.services.scrape.extraction import _extract_links

@@ -686,6 +686,17 @@ def _extract_links(
     for tag in doc.xpath("//nav|//header|//footer|//aside|//script|//style"):
         tag.drop_tree()
     base_host = (urlsplit(base_url).hostname or "").removeprefix("www.")
+    # A <base href> sets what relative links resolve against, as a browser
+    # reads them; the page's own host still decides which links are internal.
+    resolve_from = base_url
+    base = doc.find(".//base[@href]")
+    if base is not None:
+        try:
+            declared = urljoin(base_url, (base.get("href") or "").strip())
+        except ValueError:
+            declared = ""
+        if declared.lower().startswith(("http://", "https://")):
+            resolve_from = declared
     external: list[PageLink] = []
     internal: list[PageLink] = []
     seen = {base_url}
@@ -694,7 +705,7 @@ def _extract_links(
         if not href:
             continue
         try:
-            url = urljoin(base_url, href.strip()).split("#", 1)[0]
+            url = urljoin(resolve_from, href.strip()).split("#", 1)[0]
             if not url.lower().startswith(("http://", "https://")) or url in seen:
                 continue
             host = (urlsplit(url).hostname or "").removeprefix("www.")

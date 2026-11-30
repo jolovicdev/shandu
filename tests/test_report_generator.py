@@ -423,6 +423,44 @@ def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> Non
     assert "Weak claim [15, 16, 17]." in rendered
 
 
+def test_range_markers_expand_when_live_and_stay_literal_otherwise() -> None:
+    citations = [
+        CitationEntry(
+            citation_id=number,
+            evidence_ids=[f"e{number}"],
+            url=f"https://example.com/{number}",
+            title=f"Source {number}",
+            publisher="example.com",
+            accessed_at="2026-02-21",
+        )
+        for number in range(1, 6)
+    ]
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=(
+            "# Report\n\n"
+            "One outlier disagrees [5]. Most studies agree [2-4]. "
+            "Two more concur [1–2]. Scores run [0–1], and [4-9] names no source."
+        ),
+    )
+
+    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+
+    assert rendered.markdown.splitlines()[2] == (
+        "One outlier disagrees [1]. Most studies agree [2][3][4]. "
+        "Two more concur [5][2]. Scores run [0–1], and [4-9] names no source."
+    )
+    assert [entry.url for entry in rendered.citations] == [
+        "https://example.com/5",
+        "https://example.com/2",
+        "https://example.com/3",
+        "https://example.com/4",
+        "https://example.com/1",
+    ]
+
+
 def test_report_service_strips_horizontal_rules_but_keeps_setext() -> None:
     service = ReportService()
     request = ResearchRequest(query="Compare X vs Y")

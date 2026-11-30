@@ -476,11 +476,14 @@ class ReportService:
         # A dropped marker run takes the spaces before it, so "size [99]." reads
         # "size." rather than "size .", except at a line start, where they are
         # indentation. Matching a full adjacent cluster keeps the space before
-        # any surviving marker in "word [99][1].".
+        # any surviving marker in "word [99][1].". A range such as [2-4] or
+        # [2–4] counts as one marker.
+        marker_token = r"\d+[ \t]*[-\u2013][ \t]*\d+|[A-Za-z0-9_-]{1,64}"
         cluster_pattern = re.compile(
-            r"(?<![ \t\u00a0])([ \t\u00a0]*)((?:\[[A-Za-z0-9_-]{1,64}\])+)"
+            rf"(?<![ \t\u00a0])([ \t\u00a0]*)((?:\[(?:{marker_token})\])+)"
         )
-        token_pattern = re.compile(r"\[([A-Za-z0-9_-]{1,64})\]")
+        token_pattern = re.compile(rf"\[({marker_token})\]")
+        range_pattern = re.compile(r"(\d+)[ \t]*[-\u2013][ \t]*(\d+)")
 
         def replace(match: re.Match[str]) -> str:
             space, cluster = match.groups()
@@ -488,9 +491,21 @@ class ReportService:
             kept: list[str] = []
             for token_match in token_pattern.finditer(cluster):
                 token = token_match.group(1)
+                span = range_pattern.fullmatch(token)
                 if token.isdigit():
                     if token in valid_numbers:
                         kept.append(f"[{int(token)}]")
+                elif span:
+                    # A range expands only when every number in it is a live
+                    # citation; a numeric interval such as [0–1] stays as
+                    # printed, as a group such as [0, 1] does.
+                    first, last = int(span.group(1)), int(span.group(2))
+                    if first <= last and all(
+                        str(number) in valid_numbers for number in range(first, last + 1)
+                    ):
+                        kept.extend(f"[{number}]" for number in range(first, last + 1))
+                    else:
+                        kept.append(token_match.group(0))
                 elif token in evidence_to_number:
                     kept.append(f"[{evidence_to_number[token]}]")
                 elif not re.fullmatch(r"[0-9a-fA-F]{32}", token):

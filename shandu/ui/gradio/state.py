@@ -9,6 +9,7 @@ from html import escape
 from typing import Any
 
 from ...contracts import CitationEntry, ResearchRunResult, RunEvent
+from ...services.report import FENCE_LINE
 from ..formatting import audit_summary, event_reason, metric_text, rewrite_task_label
 
 _STAGE_WORDS = {
@@ -30,7 +31,6 @@ _ACCESS_DATE = re.compile(r"\(accessed (\d{4}-\d{2}-\d{2})\)")
 _MARKER_OR_CODE = re.compile(
     r"(`+).+?\1|\[(?:[^\[\]\n]|\[[^\]]*\])*\]\([^)\n]*\)|\[(\d+)\](?!\()"
 )
-_FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _link_marker(match: re.Match[str]) -> str:
@@ -70,7 +70,9 @@ def _outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
     fence_char = ""
     fence_len = 0
     for index, line in enumerate(lines):
-        match = _FENCE_OPEN.match(line)
+        # The renderer's notion of a fence, so code it left untouched (also
+        # under a list item or in a block quote) is not linked here either.
+        match = FENCE_LINE.match(line)
         if match:
             marker, info = match.group(1), match.group(2)
             if fence_char:

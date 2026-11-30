@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import time
 from datetime import datetime, timezone
 
@@ -354,14 +355,33 @@ def test_print_event_keeps_the_whole_line_when_the_output_is_not_a_terminal() ->
     assert url in text and "q" * 40 in text
 
 
+class _Screen(io.StringIO):
+    """A terminal a person is watching."""
+
+    def isatty(self) -> bool:
+        return True
+
+
 def test_print_event_crops_to_one_line_on_a_terminal() -> None:
+    url = "https://example.com/" + "a-long-path/" * 8
+    event = _event("Task t1 extracted page", "t1", payload={"url": url})
+
+    text = _printed([event], force_terminal=True, force_interactive=True, file=_Screen())
+
+    assert len(text.splitlines()) == 1
+    assert len(text.splitlines()[0]) == 60 and text.splitlines()[0].endswith("…")
+
+
+def test_print_event_keeps_the_whole_line_in_a_log_under_force_color() -> None:
+    # FORCE_COLOR, which CI sets to color its logs, makes Rich call a log
+    # file a terminal.
     url = "https://example.com/" + "a-long-path/" * 8
     event = _event("Task t1 extracted page", "t1", payload={"url": url})
 
     text = _printed([event], force_terminal=True)
 
     assert len(text.splitlines()) == 1
-    assert len(text.splitlines()[0]) == 60 and text.splitlines()[0].endswith("…")
+    assert url in text
 
 
 def test_snapshot_takes_the_run_id_from_the_first_event_and_the_last() -> None:

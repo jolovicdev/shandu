@@ -574,11 +574,12 @@ class ShanduUI:
             return
         target = target or self.console
         line = self.event_line(event, snapshot, verbose)
-        if target.is_terminal:
+        if intro.is_watched(target):
             # One event, one line: a wrapped stream loses the column alignment.
             target.print(line, no_wrap=True, overflow="ellipsis", crop=True)
         else:
-            # A log keeps the whole query and URL.
+            # A log keeps the whole query and URL, also under FORCE_COLOR,
+            # which makes Rich call a log file a terminal.
             target.print(line, soft_wrap=True)
 
     def live_progress(self, snapshot: RunSnapshot, console: Console) -> Live:

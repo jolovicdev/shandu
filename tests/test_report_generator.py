@@ -323,6 +323,19 @@ def test_strip_provenance_column_drops_source_column(
         assert text not in result
 
 
+def test_strip_provenance_keeps_a_list_item_table_indented() -> None:
+    markdown = (
+        "- Results:\n\n"
+        "  | Model | Score | Source |\n"
+        "  | --- | --- | --- |\n"
+        "  | A | 90 | [1] |"
+    )
+
+    result = ReportService()._strip_provenance_columns(markdown)
+
+    assert result == "- Results:\n\n  | Model | Score |\n  | --- | --- |\n  | A [1] | 90 |"
+
+
 def test_strip_provenance_leaves_malformed_and_clean_tables() -> None:
     service = ReportService()
     malformed = "| A | Source |\n|---|---|\n| only one cell |"

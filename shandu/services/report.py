@@ -239,8 +239,11 @@ class ReportService:
         if not banned:
             return rows
 
+        # A table inside a list item keeps the item's indentation.
+        indent = rows[0][: len(rows[0]) - len(rows[0].lstrip())]
+
         def join(cells: list[str]) -> str:
-            return "| " + " | ".join(cells) + " |"
+            return indent + "| " + " | ".join(cells) + " |"
 
         rewritten = [
             join([cell for index, cell in enumerate(header) if index not in banned]),

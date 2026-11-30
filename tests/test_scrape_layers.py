@@ -372,6 +372,19 @@ def test_parse_csv_extracts_rows() -> None:
     assert "Bob | 200" in result.text
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'id,abstract\n1,"' + b"long abstract text " * 8000 + b'"\n2,short\n',
+        b'id,name\n1,"Smith, John\n' + b"2,row after the stray quote\n" * 6000,
+    ],
+)
+def test_parse_csv_reads_as_text_when_a_field_outgrows_the_csv_reader(data: bytes) -> None:
+    result = _parse_csv(data)
+    assert result.text.startswith("id,")
+    assert "Smith" in result.text or "long abstract text" in result.text
+
+
 def test_parse_plaintext_extracts_text() -> None:
     result = _parse_plaintext(b"Hello world")
     assert result.text == "Hello world"

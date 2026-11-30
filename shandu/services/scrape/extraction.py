@@ -623,13 +623,19 @@ def _parse_csv(data: bytes, charset: str | None = None) -> _ExtractionResult:
         reader = csv.reader(io.StringIO(text))
         rows: list[str] = []
         chars = 0
-        for row in reader:
-            if row:
-                line = " | ".join(row)
-                rows.append(line)
-                chars += len(line) + 1
-                if chars >= _MAX_EXTRACTED_CHARS:
-                    break
+        try:
+            for row in reader:
+                if row:
+                    line = " | ".join(row)
+                    rows.append(line)
+                    chars += len(line) + 1
+                    if chars >= _MAX_EXTRACTED_CHARS:
+                        break
+        except csv.Error:
+            # A field past the reader's size limit, often an unclosed quote
+            # that runs on to the end of the file, stops the parse; the file
+            # is read as plain text so its rows still reach extraction.
+            return _parse_plaintext(data, charset)
         text = _cap_text("\n".join(rows))
         if not text:
             raise _ParseError("non_text_content", "Empty CSV")

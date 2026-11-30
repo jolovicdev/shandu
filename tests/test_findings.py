@@ -297,3 +297,18 @@ def test_coverage_counts_one_organizations_subdomains_as_one_site() -> None:
     assert support("bbc.co.uk", "theguardian.co.uk") == ("strong", 2)
     assert support("alice.github.io", "bob.github.io") == ("strong", 2)
     assert support("nature.com", "science.org") == ("strong", 2)
+
+
+def test_verified_claims_measure_quotes_without_spaces_in_characters() -> None:
+    # Chinese, Japanese, and Thai put no spaces between words, so a whole
+    # sentence would count as one word and every quote would be rejected.
+    page = "研究人员发现，该模型在长文本任务上的延迟降低了百分之三十。\n短句。"
+    claims = [
+        Claim(statement="Latency fell 30%", quote="该模型在长文本任务上的延迟降低了百分之三十", sub_question=1),
+        Claim(statement="Too short", quote="短句", sub_question=1),
+        Claim(statement="Not in the page", quote="该模型的吞吐量提高了一倍以上", sub_question=1),
+    ]
+
+    kept = verified_claims(claims, page, sub_question_count=1)
+
+    assert [claim.statement for claim in kept] == ["Latency fell 30%"]

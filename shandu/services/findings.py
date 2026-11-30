@@ -30,6 +30,19 @@ _NEGATION = re.compile(
 )
 # A shorter quote appears in almost any page, so it proves nothing.
 _MIN_QUOTE_WORDS = 4
+# Chinese, Japanese, Thai, Lao, Khmer, and Burmese put no spaces between
+# words, so a quote in them is measured in characters, about two per word.
+_UNSPACED_CHAR = re.compile(
+    "[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+)
+_MIN_UNSPACED_QUOTE_CHARS = 2 * _MIN_QUOTE_WORDS
+
+
+def _long_enough(quote: str) -> bool:
+    return (
+        len(quote.split()) >= _MIN_QUOTE_WORDS
+        or len(_UNSPACED_CHAR.findall(quote)) >= _MIN_UNSPACED_QUOTE_CHARS
+    )
 
 
 def _normalize(text: str) -> str:
@@ -42,7 +55,8 @@ def verified_claims(
     """Keep claims whose quote appears verbatim in the text the model read.
 
     Matching ignores whitespace and case only, so a paraphrased quote fails,
-    and a quote under four words is rejected. A sub-question index outside
+    and a quote under four words (eight characters in a script written
+    without spaces) is rejected. A sub-question index outside
     the brief is cleared, not trusted.
     """
     haystack = _normalize(page_text)
@@ -51,7 +65,7 @@ def verified_claims(
         quote = " ".join(claim.quote.split())
         if (
             not claim.statement.strip()
-            or len(quote.split()) < _MIN_QUOTE_WORDS
+            or not _long_enough(quote)
             or _normalize(quote) not in haystack
         ):
             continue

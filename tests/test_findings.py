@@ -276,3 +276,24 @@ def test_a_negation_with_a_typographic_apostrophe_keeps_claims_apart() -> None:
     )
 
     assert [finding.evidence_ids for finding in findings] == [["e1"], ["e2"]]
+
+
+def test_coverage_counts_one_organizations_subdomains_as_one_site() -> None:
+    # ARCH.md: strong takes credible pages from two or more independent sites.
+    def support(*hosts: str) -> tuple[str, int]:
+        brief = ResearchBrief(scope="s", sub_questions=["q1"])
+        evidence = [
+            _record(f"e{n}", host, 0.9, Claim(statement=f"claim {n}", quote="x", sub_question=1))
+            for n, host in enumerate(hosts)
+        ]
+        item = coverage_matrix(brief, evidence)[0]
+        return item.strength, item.credible_sources
+
+    assert support("pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov") == ("moderate", 1)
+    assert support("en.wikipedia.org", "en.m.wikipedia.org") == ("moderate", 1)
+    assert support("bbc.co.uk", "news.bbc.co.uk") == ("moderate", 1)
+    assert support("www.nature.com", "nature.com") == ("moderate", 1)
+    # Different sites, including two on one hosting platform, stay apart.
+    assert support("bbc.co.uk", "theguardian.co.uk") == ("strong", 2)
+    assert support("alice.github.io", "bob.github.io") == ("strong", 2)
+    assert support("nature.com", "science.org") == ("strong", 2)

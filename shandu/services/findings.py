@@ -127,6 +127,40 @@ def _site_key(record: EvidenceRecord) -> str:
     return record.requested_url
 
 
+# A country's second level, as in bbc.co.uk or abc.net.au, which belongs to
+# no single organization.
+_SECOND_LEVELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"})
+# Platforms whose subdomains are separate sites run by separate people.
+_HOSTING_PLATFORMS = frozenset(
+    {
+        "blogspot.com",
+        "github.io",
+        "gitlab.io",
+        "netlify.app",
+        "pages.dev",
+        "readthedocs.io",
+        "substack.com",
+        "vercel.app",
+        "wordpress.com",
+    }
+)
+
+
+def _organization(site: str) -> str:
+    """The registrable domain behind a host, so that one organization's
+    subdomains (an article's PubMed abstract and its PMC full text, a site's
+    mobile pages) count as one source."""
+    labels = site.split(".")
+    if len(labels) <= 2 or all(label.isdigit() for label in labels):
+        return site
+    keep = 2
+    if ".".join(labels[-2:]) in _HOSTING_PLATFORMS or (
+        len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVELS
+    ):
+        keep = 3
+    return ".".join(labels[-keep:])
+
+
 def coverage_matrix(
     brief: ResearchBrief, evidence: list[EvidenceRecord]
 ) -> list[SubQuestionCoverage]:
@@ -135,7 +169,7 @@ def coverage_matrix(
     credibility = {
         record.evidence_id: record.credibility_score or 0.0 for record in evidence
     }
-    domains = {record.evidence_id: _site_key(record) for record in evidence}
+    domains = {record.evidence_id: _organization(_site_key(record)) for record in evidence}
     matrix: list[SubQuestionCoverage] = []
     for index, question in enumerate(brief.sub_questions, start=1):
         supporting = [finding for finding in findings if index in finding.sub_questions]

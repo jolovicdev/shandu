@@ -579,8 +579,9 @@ def _run_to_completion(
     phase: str = "brief",
     again_flags: str = "",
     writer_model: str | None = None,
+    first_round: int = 0,
 ) -> ResearchRunResult:
-    snapshot = ui.new_snapshot(request, str(config.get("api", "model")), phase)
+    snapshot = ui.new_snapshot(request, str(config.get("api", "model")), phase, first_round)
 
     def on_event(event: RunEvent) -> None:
         snapshot.apply(event)
@@ -742,9 +743,9 @@ def _print_cancelled(
     diag.print(escape(_resume_hint(run_id, again, flags)))
 
 
-def _load_request(engine: ShanduEngine, run_id: str) -> ResearchRequest:
+def _load_run(engine: ShanduEngine, run_id: str) -> ResearchRunResult:
     try:
-        return engine.load_run(run_id).request
+        return engine.load_run(run_id)
     except RunNotFoundError:
         raise _no_such_run(run_id) from None
 
@@ -770,7 +771,8 @@ def resume_command(
     diag = err_console if (json_output and not output) else console
     with closing(ShanduEngine.from_config()) as engine:
         run_id, _ = _resolve_run(engine, run_id)
-        request = _load_request(engine, run_id)
+        stored = _load_run(engine, run_id)
+        request = stored.request
         _play_intro(diag, json_output)
         diag.print(
             ui.header(request.query, [f"resuming {run_id[:8]}", str(config.get("api", "model"))])
@@ -781,6 +783,9 @@ def resume_command(
             diag,
             verbose,
             phase="plan",
+            # The card counts from the iteration after the last stored one;
+            # a run with every iteration done shows its last.
+            first_round=min(len(stored.iteration_summaries), request.max_iterations - 1),
         )
         _deliver(engine, result, output, json_output, diag)
 
@@ -814,7 +819,7 @@ def report_command(
     diag = err_console if (json_output and not output) else console
     with closing(ShanduEngine.from_config(writer_model=model)) as engine:
         run_id, _ = _resolve_run(engine, run_id)
-        request = _load_request(engine, run_id)
+        request = _load_run(engine, run_id).request
         overrides: dict[str, Any] = {}
         if detail_level is not None:
             overrides["detail_level"] = detail_level

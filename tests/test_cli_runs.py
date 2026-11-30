@@ -589,3 +589,50 @@ def test_a_rejected_writer_key_names_its_variable_and_the_retry_keeps_the_flags(
         "Continue with: shandu report c6e2ada6 --model openai/gpt-x --detail-level concise"
         in result.stderr
     )
+
+
+def test_resume_counts_iterations_from_where_the_stored_run_stopped(monkeypatch) -> None:
+    from rich.console import Console
+
+    from shandu import cli as cli_module
+    from shandu.contracts import IterationSynthesis
+
+    snapshots = []
+    new_snapshot = cli_module.ui.new_snapshot
+
+    def recording_snapshot(*args, **kwargs):
+        snapshots.append(new_snapshot(*args, **kwargs))
+        return snapshots[-1]
+
+    monkeypatch.setattr(cli_module.ui, "new_snapshot", recording_snapshot)
+    request = ResearchRequest(query="q", max_iterations=3)
+    cards: list[str] = []
+
+    async def resume(run_id, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Resuming run at iteration 2", metrics={"run_id": run_id})
+        )
+        # The card while the next iteration's plan is written.
+        card = Console(record=True, width=100, theme=cli_module.ui.theme)
+        card.print(cli_module.ui.progress(snapshots[-1], card))
+        cards.append(card.export_text())
+        return ResearchRunResult(run_id=run_id, request=request, report_markdown="Body")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("473677ec1d73484f919f35932bbdeddd", status="failed")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id,
+            request=request,
+            report_markdown="",
+            iteration_summaries=[IterationSynthesis(summary="first")],
+        ),
+        resume=resume,
+        report_path=lambda run_id: Path("missing.md"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
+
+    result = CliRunner(mix_stderr=False).invoke(cli, ["resume", "473677ec"])
+
+    assert result.exit_code == 0, result.output
+    assert "ITERATION 2 OF 3" in cards[0]

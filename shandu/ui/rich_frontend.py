@@ -483,9 +483,13 @@ class ShanduUI:
         return Group(*parts)
 
     def new_snapshot(
-        self, request: ResearchRequest, model: str, phase: str = "brief"
+        self, request: ResearchRequest, model: str, phase: str = "brief", first_round: int = 0
     ) -> RunSnapshot:
-        return RunSnapshot(request=request, model=model, phase=phase, first_phase=phase)
+        """``first_round`` is the iteration a resumed run starts at, which its
+        first event does not carry."""
+        return RunSnapshot(
+            request=request, model=model, phase=phase, first_phase=phase, round=first_round
+        )
 
     def key_values(self, title: str, rows: Sequence[tuple[str, str | Text]]) -> RenderableType:
         table = Table.grid(padding=(0, 3))

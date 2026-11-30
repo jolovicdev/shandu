@@ -41,7 +41,9 @@ class CostTracker:
             current = self._snapshot
             self._snapshot = CostSnapshot(
                 llm_calls=current.llm_calls + 1,
-                cost_events=current.cost_events + (1 if cost is not None else 0),
+                # A price table that lacks the model reports a cost of zero,
+                # which is no price; costing.py meters runs the same way.
+                cost_events=current.cost_events + (1 if cost else 0),
                 total_cost_usd=current.total_cost_usd + (cost or 0.0),
                 total_tokens=current.total_tokens + (total_tokens or 0),
                 prompt_tokens=current.prompt_tokens + (prompt_tokens or 0),

@@ -410,3 +410,24 @@ def test_resume_after_the_loop_decided_to_stop_does_not_research_further(tmp_pat
     assert result.run_stats["iterations"] == 1
     assert store.load(seen["run_id"]).status["status"] == "completed"
 
+
+
+class _NoModelCalls(_Lead):
+    async def build_final_report(self, *args, **kwargs):
+        raise AssertionError("resuming a completed run must not write a new report")
+
+
+def test_resuming_a_completed_run_returns_it_without_model_calls(tmp_path) -> None:
+    store = RunStore(tmp_path)
+    request = ResearchRequest(query="q", max_iterations=1, parallelism=1)
+    finished = asyncio.run(_orchestrator(store, _Lead(), _Subagent("a")).run(request))
+    report = store.report_path(finished.run_id).read_text(encoding="utf-8")
+
+    resumed = asyncio.run(
+        _orchestrator(store, _NoModelCalls(), _NoSearch()).resume(finished.run_id)
+    )
+
+    assert resumed.run_id == finished.run_id
+    assert resumed.report_markdown == report
+    assert store.report_path(finished.run_id).read_text(encoding="utf-8") == report
+    assert store.load(finished.run_id).status["status"] == "completed"

@@ -212,6 +212,24 @@ class LeadOrchestrator:
         progress_callback: ProgressCallback | None = None,
     ) -> ResearchRunResult:
         stored = self._store.load(run_id)
+        if (
+            stored.status.get("status") == "completed"
+            and self._store.report_path(run_id).is_file()
+        ):
+            # Nothing is left to continue. Writing the report again would
+            # spend model calls and replace it; `rewrite_report` does that
+            # when it is asked for.
+            result = self._store.load_result(run_id)
+            await self._emit(
+                progress_callback,
+                RunEvent(
+                    stage="complete",
+                    message="Run already completed",
+                    metrics=result.run_stats,
+                    payload={"run_id": run_id},
+                ),
+            )
+            return result
         state = _RunState.from_stored(stored, include_partial=False)
         # The interrupted iteration runs again from its plan, so the pages it
         # read before the interruption must not survive into later loads.

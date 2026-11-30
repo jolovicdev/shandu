@@ -26,9 +26,13 @@ _REDIRECTOR_HOSTS = frozenset({"doi.org", "dx.doi.org"})
 # A "#" after a capital is part of a name such as C#.
 _HEADING_ANCHOR = re.compile(r"(?:\s*\u00b6|(?<=\w\w)#)$")
 # Copies of one paper share a DOI or an arXiv id, and a publisher's PDF sits
-# beside its HTML page with ".pdf" added.
+# beside its HTML page with ".pdf" added. bioRxiv and medRxiv add ".full" or
+# ".abstract" instead.
 _DOI = re.compile(r"10\.\d{4,9}/[^\s?#]+", re.IGNORECASE)
-_DOI_VIEW_SUFFIX = re.compile(r"(?:\.pdf|/(?:full|pdf|epdf|abstract|fulltext))+$")
+_DOI_VIEW_SUFFIX = re.compile(r"(?:\.pdf|\.full|\.abstract|/(?:full|pdf|epdf|abstract|fulltext))+$")
+# bioRxiv and medRxiv (DOI prefix 10.1101) serve each version of a preprint
+# at its DOI plus "v1", "v2", ...; the DOI itself names the work.
+_PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 _ARXIV_ID = re.compile(r"\d{4}\.\d{4,5}")
 # The same long title on two sites names one work, such as a paper on its
 # journal's site and on PubMed Central.
@@ -106,7 +110,7 @@ class CitationAgent:
         doi = _DOI.search(path)
         arxiv = _ARXIV_ID.search(path) if host.endswith("arxiv.org") else None
         if doi:
-            value = _DOI_VIEW_SUFFIX.sub("", doi.group(0).lower())
+            value = _PREPRINT_VERSION.sub(r"\1", _DOI_VIEW_SUFFIX.sub("", doi.group(0).lower()))
             if value.startswith("10.48550/arxiv."):
                 arxiv_id = re.sub(r"v\d+$", "", value.removeprefix("10.48550/arxiv."))
                 keys.append(("arxiv", arxiv_id))

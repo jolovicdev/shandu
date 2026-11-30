@@ -189,6 +189,23 @@ def test_ledger_keeps_works_apart_whose_identifiers_differ() -> None:
     assert [entry.evidence_ids for entry in citations] == [["e1", "e3", "e5"], ["e2"], ["e4"]]
 
 
+def test_ledger_merges_every_copy_of_a_biorxiv_preprint() -> None:
+    title = "Neutralizing antibody responses to SARS-CoV-2 in convalescent patients"
+    landing = "https://www.medrxiv.org/content/10.1101/2020.03.30.20047365"
+    evidence = [
+        _record("e1", "https://doi.org/10.1101/2020.03.30.20047365", title),
+        _record("e2", landing + "v2", title),
+        _record("e3", landing + "v2.full", title),
+        _record("e4", landing + "v2.full.pdf", title),
+        _record("e5", landing + "v1.abstract", title),
+        _record("e6", "https://www.biorxiv.org/content/10.1101/2021.01.15.426911v1", title),
+    ]
+
+    citations = asyncio.run(CitationAgent().build_citations("q", evidence))
+
+    assert [entry.evidence_ids for entry in citations] == [["e1", "e2", "e3", "e4", "e5"], ["e6"]]
+
+
 def test_ledger_drops_a_title_suffix_that_names_the_publisher() -> None:
     agent = CitationAgent()
     evidence = [

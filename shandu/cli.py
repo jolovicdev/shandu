@@ -971,6 +971,14 @@ def clean(force: bool, include_runs: bool) -> None:
     refusal = _refuse_clean_target(runtime_dir)
     if refusal is not None:
         raise click.ClickException(refusal)
+    # Storage set to ~/.shandu holds the saved settings and API key beside
+    # the caches; cleaning must never take them.
+    config_file = config._path.expanduser().resolve()
+    if include_runs and config_file.is_relative_to(runtime_dir):
+        raise click.ClickException(
+            f"Refusing to delete {runtime_dir}: it holds the saved settings in {config_file}. "
+            "Run shandu clean without --all to remove the caches only."
+        )
 
     runs_dir = runtime_dir / "runs"
     run_count = sum(1 for entry in runs_dir.iterdir() if entry.is_dir()) if runs_dir.is_dir() else 0
@@ -986,7 +994,7 @@ def clean(force: bool, include_runs: bool) -> None:
         shutil.rmtree(runtime_dir)
     else:
         for entry in runtime_dir.iterdir():
-            if entry == runs_dir:
+            if entry == runs_dir or config_file.is_relative_to(entry):
                 continue
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)

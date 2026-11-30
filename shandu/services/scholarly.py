@@ -30,8 +30,10 @@ _ARXIV_INTERVAL_SECONDS = 3.0
 _PUBMED_INTERVAL_SECONDS = 0.5
 _SNIPPET_CHARS = 400
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
-_SITE_OPERATOR = re.compile(r"\s*\bsite:\S+", re.IGNORECASE)
-_SITE = re.compile(r"\bsite:(\S+)", re.IGNORECASE)
+_SITE_OPERATOR = re.compile(r"\s*-?\bsite:\S+", re.IGNORECASE)
+# -site: excludes a site, so it never chooses an index; a closing
+# parenthesis or comma after a site belongs to the query around it.
+_SITE = re.compile(r"(?<![-\w])site:([^\s()\[\],;]+)", re.IGNORECASE)
 # Where each index's results live. OpenAlex is absent because it always runs:
 # its links include publisher pages, and for gold open-access journals the
 # open-access PDF it prefers is on the publisher's own host.
@@ -137,7 +139,7 @@ class ScholarlySearchService:
             "pubmed": self._search_pubmed,
         }
         sites = [
-            site.split("/", 1)[0].lower().removeprefix("www.")
+            site.split("/", 1)[0].lower().rstrip(".").removeprefix("www.")
             for site in _SITE.findall(query)
         ]
         if sites:

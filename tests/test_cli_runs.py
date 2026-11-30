@@ -591,6 +591,32 @@ def test_a_rejected_writer_key_names_its_variable_and_the_retry_keeps_the_flags(
     )
 
 
+def test_an_unknown_writer_model_is_named_in_the_fix(monkeypatch) -> None:
+    # `shandu info` shows the configured model, not the --model just typed.
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Rewriting", metrics={"run_id": "c6e2ada6ffff"})
+        )
+        raise ProviderRejectedError("model", "LLM Provider NOT provided")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+
+    result = CliRunner(mix_stderr=False).invoke(cli, ["report", "c6e2", "--model", "typo/x"])
+
+    assert result.exit_code == 1
+    assert "Check the writer model typo/x given with --model" in result.stderr
+
+
 def test_resume_counts_iterations_from_where_the_stored_run_stopped(monkeypatch) -> None:
     from rich.console import Console
 

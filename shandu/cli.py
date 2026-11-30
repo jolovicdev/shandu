@@ -727,6 +727,12 @@ def _rejection_fix(exc: ProviderRejectedError, writer_model: str | None = None) 
             )
         return f"Set the key with `shandu configure` or in {variable}; `shandu info` shows what is in use."
     if exc.kind == "model":
+        if writer_model:
+            # `shandu info` shows the configured model, not the one just typed.
+            return (
+                f"Check the writer model {writer_model} given with --model, or the model "
+                "`shandu info` shows, which the other calls use."
+            )
         return "Check the model name with `shandu info`; `shandu configure` or SHANDU_MODEL changes it."
     return "Add credit with the model provider."
 

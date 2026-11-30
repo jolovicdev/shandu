@@ -318,10 +318,17 @@ class RunSnapshot:
                     task.state = "done"
             self.phase = "synthesize"
         elif event.stage == "synthesize":
+            # Only what the loop goes by counts. The adaptive policy takes the
+            # lead's continue_loop and stop_reason as advice it does not
+            # follow; a stop it decides on shows once the citations arrive,
+            # which takes no model call.
             stopped = (
                 self.iteration + 1 >= self.request.max_iterations
                 or "max_cost_usd" in metrics
-                or bool(payload.get("stop_reason"))
+                or (
+                    metrics.get("depth_policy") == "fixed"
+                    and metrics.get("continue_loop") is False
+                )
             )
             self.phase = "cite" if stopped else "plan"
             if not stopped:

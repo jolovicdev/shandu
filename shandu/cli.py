@@ -4,6 +4,7 @@ import errno
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -576,6 +577,8 @@ def _run_to_completion(
     verbose: bool = False,
     again: str = "resume",
     phase: str = "brief",
+    again_flags: str = "",
+    writer_model: str | None = None,
 ) -> ResearchRunResult:
     snapshot = ui.new_snapshot(request, str(config.get("api", "model")), phase)
 
@@ -593,14 +596,14 @@ def _run_to_completion(
     except KeyboardInterrupt:
         if future is not None:
             AsyncRunner.cancel_and_wait(future)
-        _print_cancelled(diag, snapshot.run_id, again)
+        _print_cancelled(diag, snapshot.run_id, again, again_flags)
         raise SystemExit(130) from None
     except RunNotFoundError as exc:
         raise click.ClickException(f"Run {exc} not found.") from None
     except ProviderRejectedError as exc:
-        steps = [str(exc), _rejection_fix(exc)]
+        steps = [str(exc), _rejection_fix(exc, writer_model)]
         if snapshot.run_id != "pending":
-            steps.append(_resume_hint(snapshot.run_id, again))
+            steps.append(_resume_hint(snapshot.run_id, again, again_flags))
         raise click.ClickException("\n".join(steps)) from None
     except Exception as exc:
         # The run is stored as failed with its cause; --verbose keeps the
@@ -609,7 +612,7 @@ def _run_to_completion(
             raise
         steps = [f"Run failed: {' '.join(str(exc).split()) or type(exc).__name__}"]
         if snapshot.run_id != "pending":
-            steps.append(_resume_hint(snapshot.run_id, again))
+            steps.append(_resume_hint(snapshot.run_id, again, again_flags))
         raise click.ClickException("\n".join(steps)) from None
 
     if verbose:
@@ -706,26 +709,37 @@ def _no_such_run(run_id: str) -> click.ClickException:
     return click.ClickException(f"No run starts with {run_id}. See `shandu list`.")
 
 
-def _resume_hint(run_id: str, again: str = "resume") -> str:
-    return f"Continue with: shandu {again} {run_id[:8]}"
+def _resume_hint(run_id: str, again: str = "resume", flags: str = "") -> str:
+    return f"Continue with: shandu {again} {run_id[:8]}" + (f" {flags}" if flags else "")
 
 
-def _rejection_fix(exc: ProviderRejectedError) -> str:
+def _rejection_fix(exc: ProviderRejectedError, writer_model: str | None = None) -> str:
     if exc.kind == "key":
         variable = config.get_api_key_env_name() or "the provider's key variable"
+        # A writer model given on the command line bills its own provider,
+        # whose key the saved settings may not hold.
+        writer_variable = config.get_api_key_env_name(writer_model) if writer_model else ""
+        if writer_variable and writer_variable != variable:
+            return (
+                f"Set the key for {writer_model} in {writer_variable}. The other calls use "
+                f"{variable}, which `shandu configure` sets; `shandu info` shows what is in use."
+            )
         return f"Set the key with `shandu configure` or in {variable}; `shandu info` shows what is in use."
     if exc.kind == "model":
         return "Check the model name with `shandu info`; `shandu configure` or SHANDU_MODEL changes it."
     return "Add credit with the model provider."
 
 
-def _print_cancelled(diag: Console, run_id: str, again: str = "resume") -> None:
+def _print_cancelled(
+    diag: Console, run_id: str, again: str = "resume", flags: str = ""
+) -> None:
     # "pending" is a snapshot that has seen no event, so no run exists to resume.
     if run_id == "pending":
         diag.print("Run cancelled.")
         return
     diag.print(f"Run cancelled. Progress is saved as run {run_id[:8]}.")
-    diag.print(_resume_hint(run_id, again))
+    # The flags can hold a path, which is not Rich markup.
+    diag.print(escape(_resume_hint(run_id, again, flags)))
 
 
 def _load_request(engine: ShanduEngine, run_id: str) -> ResearchRequest:
@@ -806,6 +820,14 @@ def report_command(
             overrides["detail_level"] = detail_level
         if no_audit:
             overrides["audit"] = False
+        # Trying again repeats the rewrite as asked, so the hint keeps its flags.
+        flags = [
+            *(("--model", model) if model else ()),
+            *(("--detail-level", detail_level) if detail_level else ()),
+            *(("--no-audit",) if no_audit else ()),
+            *(("--output", output) if output else ()),
+            *(("--json-output",) if json_output else ()),
+        ]
         _play_intro(diag, json_output)
         diag.print(
             ui.header(
@@ -823,6 +845,8 @@ def report_command(
             diag,
             again="report",
             phase="cite",
+            again_flags=shlex.join(flags),
+            writer_model=model,
         )
         _deliver(engine, result, output, json_output, diag)
 

@@ -553,3 +553,39 @@ def test_aisearch_says_when_its_output_cannot_be_written(monkeypatch, tmp_path) 
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
     assert f"Could not write {blocker / 'answer.md'}" in result.stderr
+
+
+def test_a_rejected_writer_key_names_its_variable_and_the_retry_keeps_the_flags(
+    monkeypatch,
+) -> None:
+    monkeypatch.setitem(config._config["api"], "model", "deepseek/deepseek-flash")
+    monkeypatch.setitem(config._config["api"], "api_key_env", "")
+
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Rewriting", metrics={"run_id": "c6e2ada6ffff"})
+        )
+        raise ProviderRejectedError("key", "OpenAIException - Incorrect API key provided")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, ["report", "c6e2", "--model", "openai/gpt-x", "--detail-level", "concise"]
+    )
+
+    assert result.exit_code == 1
+    assert "Set the key for openai/gpt-x in OPENAI_API_KEY" in result.stderr
+    assert (
+        "Continue with: shandu report c6e2ada6 --model openai/gpt-x --detail-level concise"
+        in result.stderr
+    )

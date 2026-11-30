@@ -61,10 +61,15 @@ class AsyncRunner:
                             future.cancel()
                         else:
                             exc = finished.exception()
-                            if exc is not None:
-                                future.set_exception(exc)
-                            else:
-                                future.set_result(finished.result())
+                            try:
+                                if exc is not None:
+                                    future.set_exception(exc)
+                                else:
+                                    future.set_result(finished.result())
+                            except concurrent.futures.InvalidStateError:
+                                # The caller cancelled after the check above;
+                                # its cancellation stands.
+                                pass
                     finally:
                         done.set()
 

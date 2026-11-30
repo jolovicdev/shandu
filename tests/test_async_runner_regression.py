@@ -79,3 +79,48 @@ def test_cancel_and_wait_returns_promptly_when_cancelled_before_start() -> None:
     elapsed = time.monotonic() - started
     blocker.result(timeout=2)
     assert elapsed < 0.5
+
+
+def test_cancel_racing_the_tasks_completion_raises_nothing_on_the_loop() -> None:
+    # Found by model checking AsyncRunner's cancel handshake: the caller can
+    # cancel the future after _on_task_done has seen it pending, and
+    # set_result then raised InvalidStateError inside the loop callback.
+    import concurrent.futures
+
+    from shandu.runtime.async_runner import AsyncRunner
+
+    runner = AsyncRunner()
+    holder: dict[str, concurrent.futures.Future] = {}
+    callback_errors: list[dict] = []
+
+    class _CancelOnInspect(asyncio.Task):
+        def exception(self):  # type: ignore[override]
+            # The caller's Ctrl-C lands between the done() check and set_result.
+            holder["future"].cancel()
+            return super().exception()
+
+    gate: dict[str, asyncio.Event] = {}
+
+    async def install() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: callback_errors.append(context))
+        loop.set_task_factory(lambda lp, coro, **kw: _CancelOnInspect(coro, loop=lp, **kw))
+        gate["go"] = asyncio.Event()
+
+    async def work() -> str:
+        await gate["go"].wait()
+        return "finished"
+
+    runner.run(install())
+    future = runner.submit(work())
+    holder["future"] = future
+    loop = runner._loop
+    assert loop is not None
+    loop.call_soon_threadsafe(gate["go"].set)
+
+    with pytest.raises(concurrent.futures.CancelledError):
+        future.result(timeout=5)
+    assert getattr(future, "_shandu_done").wait(timeout=5)
+    runner.run(asyncio.sleep(0))
+
+    assert callback_errors == []

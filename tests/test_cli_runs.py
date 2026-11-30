@@ -491,3 +491,65 @@ def test_a_printed_report_comes_before_the_run_summary(monkeypatch) -> None:
 
     assert result.exit_code == 0, result.output
     assert result.stdout.index("Body") < result.stdout.index("RUN SUMMARY")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["run", "q"], ["resume", "r1"], ["report", "r1"], ["run", "q", "--json-output"]],
+)
+def test_an_output_that_cannot_be_written_names_the_stored_report(
+    monkeypatch, tmp_path, args
+) -> None:
+    stored = tmp_path / "runs" / "r1" / "report.md"
+    stored.parent.mkdir(parents=True)
+    stored.write_text("Body", encoding="utf-8")
+
+    async def finish(*_args, progress_callback=None, **_kwargs):
+        return ResearchRunResult(run_id="r1", request=ResearchRequest(query="q"), report_markdown="Body")
+
+    engine = SimpleNamespace(
+        run=finish,
+        resume=finish,
+        rewrite_report=finish,
+        list_runs=lambda: [_stored_run("r1")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="Body"
+        ),
+        report_path=lambda run_id: stored,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+    # A regular file where the output's folder should be.
+    blocker = tmp_path / "notes.txt"
+    blocker.write_text("x", encoding="utf-8")
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, [*args, "--output", str(blocker / "report.md")]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert f"Could not write {blocker / 'report.md'}" in result.stderr
+    assert f"The report is saved in {stored}" in result.stderr
+
+
+def test_aisearch_says_when_its_output_cannot_be_written(monkeypatch, tmp_path) -> None:
+    from shandu.contracts import AISearchResult
+
+    engine = SimpleNamespace(
+        ai_search_sync=lambda **_kwargs: AISearchResult(query="q", answer_markdown="Answer"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
+    blocker = tmp_path / "notes.txt"
+    blocker.write_text("x", encoding="utf-8")
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, ["aisearch", "q", "--output", str(blocker / "answer.md")]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert f"Could not write {blocker / 'answer.md'}" in result.stderr

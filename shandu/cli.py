@@ -626,6 +626,19 @@ def _emit_json(data: Any) -> None:
     click.echo(json.dumps(data, indent=2, ensure_ascii=ensure_ascii))
 
 
+def _write_output(path: Path, text: str, stored: Path | None = None) -> None:
+    # The run is paid for by now, so a path that cannot be written gets a
+    # plain error and the place the report is kept, not a traceback.
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        message = f"Could not write {path}: {exc.strerror or exc}."
+        if stored is not None and stored.is_file():
+            message += f" The report is saved in {stored}."
+        raise click.ClickException(message) from None
+
+
 def _deliver(
     engine: ShanduEngine,
     result: ResearchRunResult,
@@ -638,11 +651,11 @@ def _deliver(
     if output:
         diag.print(ui.result_summary(result))
         path = Path(output)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if json_output:
-            path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        else:
-            path.write_text(result.report_markdown, encoding="utf-8")
+        _write_output(
+            path,
+            result.model_dump_json(indent=2) if json_output else result.report_markdown,
+            engine.report_path(result.run_id),
+        )
         diag.print(ui.success(f"Output saved to {path}"), soft_wrap=True)
     elif json_output:
         diag.print(ui.result_summary(result))
@@ -926,11 +939,9 @@ def ai_search_command(
 
     if output:
         path = Path(output)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if json_output:
-            path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        else:
-            path.write_text(result.answer_markdown, encoding="utf-8")
+        _write_output(
+            path, result.model_dump_json(indent=2) if json_output else result.answer_markdown
+        )
         diag.print(ui.success(f"Output saved to {path}"), soft_wrap=True)
         return
 

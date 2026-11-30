@@ -63,10 +63,18 @@ class _Throttle:
 
     def __init__(self, interval: float) -> None:
         self._interval = interval
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._last = 0.0
 
     async def wait(self) -> None:
+        # A lock belongs to the first loop that waits on it, and an engine
+        # awaited under asyncio.run twice searches from a second loop, so each
+        # loop gets its own; the time of the last call carries over.
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
         async with self._lock:
             delay = self._last + self._interval - time.monotonic()
             if delay > 0:

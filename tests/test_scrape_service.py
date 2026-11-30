@@ -219,3 +219,62 @@ def test_scrape_service_handles_malformed_url_in_scrape_many() -> None:
     pages, missed = asyncio.run(service.scrape_many(["http://[invalid"]))
     assert pages == [] and missed == 0
     asyncio.run(service.aclose())
+
+
+def test_one_scrape_service_serves_one_event_loop_after_another() -> None:
+    # An engine awaited under asyncio.run twice drives its services from two
+    # loops; the concurrency limits must hold in the second one too.
+    service = ScrapeService()
+    body = " ".join(["informative content sentence"] * 60)
+
+    class FakeResponse:
+        status = 200
+        headers = {"content-type": "text/html"}
+        charset = "utf-8"
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __aenter__(self):
+            await asyncio.sleep(0.01)
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def read(self) -> bytes:
+            return f"<html><head><title>T</title></head><body><p>{body}</p></body></html>".encode()
+
+    class FakeSession:
+        closed = False
+
+        def get(self, url, **kwargs):
+            return FakeResponse(url)
+
+    async def batch(tag: str) -> list[str | None]:
+        # More distinct hosts than the global limit, so its slots run out.
+        urls = [f"https://site-{tag}-{index}.example/" for index in range(30)]
+        pages = await asyncio.gather(*(service.scrape(url, session=FakeSession()) for url in urls))
+        return [page.fetch_error for page in pages]
+
+    assert asyncio.run(batch("a")) == [None] * 30
+    assert asyncio.run(batch("b")) == [None] * 30
+
+
+def test_domain_scheduler_serves_one_event_loop_after_another() -> None:
+    from shandu.services.scrape.scheduler import _DomainScheduler
+
+    sched = _DomainScheduler(max_concurrent_per_domain=1, base_delay=0.0)
+
+    async def fetch() -> None:
+        await sched.acquire("example.com")
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            await sched.release("example.com")
+
+    async def run() -> None:
+        await asyncio.gather(fetch(), fetch(), fetch())
+
+    asyncio.run(run())
+    asyncio.run(run())

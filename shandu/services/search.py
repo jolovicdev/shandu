@@ -107,7 +107,8 @@ class SearchService:
         self._cache: OrderedDict[str, tuple[float, list[SearchHit]]] = OrderedDict()
         self._cache_ttl = 300.0
         self._inflight: dict[str, asyncio.Task[list[SearchHit]]] = {}
-        self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
+        self._search_semaphore: asyncio.Semaphore | None = None
+        self._search_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self.last_error: str | None = None
         self._errors: OrderedDict[str, str] = OrderedDict()
 
@@ -168,13 +169,23 @@ class SearchService:
         # other callers wait on running.
         return await asyncio.shield(task)
 
+    def _loop_semaphore(self) -> asyncio.Semaphore:
+        # A semaphore belongs to the first loop that waits on it, and an
+        # engine awaited under asyncio.run twice searches from a second loop,
+        # so each loop gets its own.
+        loop = asyncio.get_running_loop()
+        if self._search_semaphore is None or self._search_semaphore_loop is not loop:
+            self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
+            self._search_semaphore_loop = loop
+        return self._search_semaphore
+
     async def _do_search(self, key: str, query: str, max_results: int) -> list[SearchHit]:
         self._errors.pop(key, None)
-        async with self._search_semaphore:
+        async with self._loop_semaphore():
             raw, backend_errors = await self._try_backends(query, max_results)
         if not raw and backend_errors:
             await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
-            async with self._search_semaphore:
+            async with self._loop_semaphore():
                 raw, backend_errors = await self._try_backends(query, max_results)
         if not raw:
             attempted = 1 if self._api is not None else len(_TEXT_BACKENDS)

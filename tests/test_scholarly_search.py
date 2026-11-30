@@ -330,3 +330,15 @@ def test_scholarly_http_error_redacts_api_key_query_params(monkeypatch) -> None:
         assert "403" in str(exc_info.value)
 
     asyncio.run(run())
+
+
+def test_provider_throttle_serves_one_event_loop_after_another() -> None:
+    # An engine awaited under asyncio.run twice drives its services from two
+    # loops; the spacing between provider calls must hold in the second one.
+    throttle = scholarly._Throttle(0.01)
+
+    async def run() -> None:
+        await asyncio.gather(throttle.wait(), throttle.wait(), throttle.wait())
+
+    asyncio.run(run())
+    asyncio.run(run())

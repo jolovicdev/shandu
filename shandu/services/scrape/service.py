@@ -249,7 +249,9 @@ class ScrapeService:
         self._timeout = int(config.get("scraper", "timeout", 20))
         self._max_concurrent = int(config.get("scraper", "max_concurrent", 5))
         self._proxy = config.get("scraper", "proxy")
-        self._semaphore = asyncio.Semaphore(max(1, min(self._max_concurrent, 12)))
+        self._fetch_limit = max(1, min(self._max_concurrent, 12))
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._domain_scheduler = _DomainScheduler(
             max_concurrent_per_domain=int(config.get("scraper", "max_concurrent_per_domain", 2)),
             base_delay=float(config.get("scraper", "domain_base_delay", 0.5)),
@@ -442,7 +444,7 @@ class ScrapeService:
 
         await self._domain_scheduler.acquire(domain)
         try:
-            async with self._semaphore:
+            async with self._loop_semaphore():
                 try:
                     headers = dict(self._headers)
                     if attempt > 0:
@@ -579,6 +581,16 @@ class ScrapeService:
                     return _error_page("scrape_failed", None, retryable=False)
         finally:
             await self._domain_scheduler.release(domain)
+
+    def _loop_semaphore(self) -> asyncio.Semaphore:
+        # A semaphore belongs to the first loop that waits on it, and an
+        # engine awaited under asyncio.run twice scrapes from a second loop,
+        # so each loop gets its own, as it gets its own session.
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not loop:
+            self._semaphore = asyncio.Semaphore(self._fetch_limit)
+            self._semaphore_loop = loop
+        return self._semaphore
 
     async def _get_session(self) -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=self._timeout)

@@ -75,3 +75,28 @@ def test_search_cache_expires_after_ttl(monkeypatch):
     stored_at, hits = service._cache[key]
     service._cache[key] = (stored_at - 61.0, hits)
     assert service._get_cached(key) is None
+
+
+def test_one_search_service_serves_one_event_loop_after_another(monkeypatch):
+    # An engine awaited under asyncio.run twice drives its services from two
+    # loops; the search concurrency limit must hold in the second one too.
+    import time
+
+    class SlowDDGS:
+        def __init__(self, *, timeout: int):
+            pass
+
+        def text(self, *, query, **kwargs):
+            time.sleep(0.01)
+            return [{"href": f"https://example.com/{query}", "title": query, "body": "B"}]
+
+    monkeypatch.setattr("shandu.services.search._resolve_ddgs", lambda: SlowDDGS)
+    service = SearchService()
+    service._api = None
+
+    async def batch(tag: str) -> list[int]:
+        hits = await asyncio.gather(*(service.search(f"{tag}{index}", 5) for index in range(10)))
+        return [len(found) for found in hits]
+
+    assert asyncio.run(batch("a")) == [1] * 10
+    assert asyncio.run(batch("b")) == [1] * 10

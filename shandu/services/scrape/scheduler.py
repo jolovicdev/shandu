@@ -9,10 +9,17 @@ class _DomainScheduler:
         self._max_concurrent = max(1, max_concurrent_per_domain)
         self._base_delay = base_delay
         self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._semaphores_loop: asyncio.AbstractEventLoop | None = None
         self._last_fetch: dict[str, float] = {}
         self._backoff: dict[str, float] = {}
 
     async def acquire(self, domain: str) -> None:
+        # A semaphore belongs to the first loop that waits on it, so a new
+        # loop starts with its own; spacing and backoff carry over.
+        loop = asyncio.get_running_loop()
+        if self._semaphores_loop is not loop:
+            self._semaphores = {}
+            self._semaphores_loop = loop
         sem = self._semaphores.setdefault(domain, asyncio.Semaphore(self._max_concurrent))
         await sem.acquire()
         previous = self._last_fetch.get(domain)

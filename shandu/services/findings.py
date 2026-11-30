@@ -21,9 +21,11 @@ _CREDIBLE = 0.6
 _SAME_CLAIM_OVERLAP = 0.8
 _WORD = re.compile(r"[^\W_]+(?:\.[0-9]+)?")
 _SIGNED_NUMBER = re.compile(r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%?")
+# "n't" also comes with a typographic apostrophe (U+2019, U+02BC), as models
+# and quoted pages often write it.
 _NEGATION = re.compile(
     r"\b(?:no|not|never|none|neither|nor|without|cannot"
-    r"|(?:can|don|doesn|didn|won|isn|aren|wasn|weren|hasn|haven|hadn|shouldn|wouldn|couldn)'t)\b",
+    r"|(?:can|don|doesn|didn|won|isn|aren|wasn|weren|hasn|haven|hadn|shouldn|wouldn|couldn)['\u2019\u02bc]t)\b",
     re.IGNORECASE,
 )
 # A shorter quote appears in almost any page, so it proves nothing.

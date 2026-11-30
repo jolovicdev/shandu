@@ -263,3 +263,16 @@ def test_build_findings_does_not_merge_conflicting_numbers_or_negations() -> Non
     )
 
     assert len(findings) == 4
+
+
+def test_a_negation_with_a_typographic_apostrophe_keeps_claims_apart() -> None:
+    # Model output and quoted web text often write "doesn\u2019t" (U+2019).
+    stated = "The new reporting rule {} apply to small firms with fewer than fifty staff in every EU member state"
+    findings = build_findings(
+        [
+            _record("e1", "a.org", 0.9, Claim(statement=stated.format("does"), quote="q1")),
+            _record("e2", "b.org", 0.9, Claim(statement=stated.format("doesn\u2019t"), quote="q2")),
+        ]
+    )
+
+    assert [finding.evidence_ids for finding in findings] == [["e1"], ["e2"]]

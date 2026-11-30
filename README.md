@@ -101,7 +101,7 @@ Every run is persisted live to `~/.shandu/storage/runs/<run_id>/`, so you can in
 | `--depth quick\|standard\|deep\|max` | Research depth preset (table below). Explicit budget flags override it. |
 | `--researcher pipeline\|agentic` | How each subagent gathers evidence. |
 | `--detail-level auto\|concise\|standard\|high` | Report length. `auto` (default) fits the evidence; the others cap at roughly 1,200, 2,200, or 3,600 words. |
-| `--depth-policy adaptive\|fixed` | `adaptive` (default) stops early once coverage is strong or stalls; `fixed` runs every iteration. |
+| `--depth-policy adaptive\|fixed` | `adaptive` (default) stops early once coverage is strong or stalls; `fixed` lets the lead agent decide when to stop. Either way the loop also stops after an iteration that finds no evidence. |
 | `--include-domain`, `--exclude-domain` | Restrict to or skip specific sites (repeatable). |
 | `--since YYYY-MM-DD` | Skip pages dated before this day. |
 | `--max-cost USD` | Stop starting new iterations once spend reaches this cap, then write the report. |

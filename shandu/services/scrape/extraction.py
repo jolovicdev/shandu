@@ -166,6 +166,7 @@ def _soup_to_blocks(soup: Tag) -> list[ContentBlock]:
 def _extract_with_trafilatura(html: str) -> _ExtractionResult | None:
     try:
         import trafilatura
+        from trafilatura.settings import set_date_params
 
         xml_result = trafilatura.extract(
             html,
@@ -174,6 +175,11 @@ def _extract_with_trafilatura(html: str) -> _ExtractionResult | None:
             include_comments=False,
             include_tables=True,
             include_images=False,
+            # The extensive date search reads a copyright footer's year as
+            # 1 January of it, which dates an undated page to a day and
+            # makes --since skip it. Built per call: it carries today as the
+            # latest date it accepts.
+            date_extraction_params=set_date_params(False),
         )
         if not xml_result:
             return None

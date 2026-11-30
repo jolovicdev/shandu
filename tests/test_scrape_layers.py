@@ -487,6 +487,17 @@ def test_extract_html_dates_arxiv_paper_from_version_stamp() -> None:
     assert _extract_html(html).published_at == "2024-04-07"
 
 
+def test_extract_html_never_dates_a_page_by_its_copyright_footer() -> None:
+    footer = "<footer><p>Copyright © 2025 Example Media Group. All rights reserved.</p></footer>"
+    undated = _long_html("Guide", words=200).replace("</body>", f"{footer}</body>", 1)
+    assert _extract_html(undated).published_at is None
+
+    dated = undated.replace(
+        "<head>", '<head><meta property="article:published_time" content="2025-09-09">', 1
+    )
+    assert _extract_html(dated).published_at == "2025-09-09"
+
+
 def test_extract_html_caps_long_successful_extraction() -> None:
     html = _long_html("Long Article", words=30000)
     result = _extract_html(html)

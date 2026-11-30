@@ -712,18 +712,17 @@ def _extract_links(
 _JSONLD_DATE_KEYS = ("datePublished", "dateCreated", "dateModified", "uploadDate")
 
 
-def _jsonld_date(data: Any) -> str | None:
+def _jsonld_date(data: Any, key: str) -> str | None:
     if isinstance(data, dict):
-        for key in _JSONLD_DATE_KEYS:
-            pub = data.get(key)
-            if isinstance(pub, str) and pub.strip():
-                return pub.strip()
+        pub = data.get(key)
+        if isinstance(pub, str) and pub.strip():
+            return pub.strip()
         graph = data.get("@graph")
         if isinstance(graph, list):
-            return _jsonld_date(graph)
+            return _jsonld_date(graph, key)
     elif isinstance(data, list):
         for item in data:
-            found = _jsonld_date(item)
+            found = _jsonld_date(item, key)
             if found:
                 return found
     return None
@@ -741,19 +740,36 @@ def _extract_published_at(
     if og_time:
         return og_time
 
+    jsonld: list[Any] = []
     for script in doc.iter("script"):
         media_type = (script.get("type") or "").split(";", 1)[0].strip().lower()
         if media_type != "application/ld+json":
             continue
         try:
-            data = json.loads(script.text or "")
+            jsonld.append(json.loads(script.text or ""))
         except (json.JSONDecodeError, TypeError):
             continue
-        found = _jsonld_date(data)
+    # The first node that carries a date can be the page's WebPage or an
+    # embedded video, so every node is searched for the publication date
+    # before any is taken for a modified or upload date.
+    for key in _JSONLD_DATE_KEYS:
+        found = _jsonld_date(jsonld, key)
         if found:
             return found
 
+    # Microdata marks the publication date on a meta or time element; the
+    # first <time> below may be a clock in the site header.
+    for node in doc.xpath("//*[@itemprop]"):
+        if (node.get("itemprop") or "").strip().lower() == "datepublished":
+            stamp = (node.get("content") or node.get("datetime") or "").strip()
+            if stamp:
+                return stamp
+
     meta_names = (
+        # The Open Graph tag under name= instead of property=, and the
+        # Highwire tag that journal pages carry.
+        "article:published_time",
+        "citation_publication_date",
         "date",
         "pubdate",
         "dc.date",

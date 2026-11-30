@@ -405,6 +405,37 @@ def test_extract_published_at_finds_known_sources(head, expected) -> None:
     assert _extract_published_at(html) == expected
 
 
+@pytest.mark.parametrize(
+    "head,expected",
+    [
+        (
+            '<script type="application/ld+json">{"@graph": ['
+            '{"@type": "WebPage", "dateModified": "2026-11-01"},'
+            '{"@type": "Article", "datePublished": "2015-03-02"}]}</script>',
+            "2015-03-02",
+        ),
+        (
+            '<script type="application/ld+json">'
+            '{"@type": "VideoObject", "uploadDate": "2026-10-10"}</script>'
+            '<script type="application/ld+json">'
+            '{"@type": "NewsArticle", "datePublished": "2012-05-05"}</script>',
+            "2012-05-05",
+        ),
+        ('<meta name="citation_publication_date" content="2013/04/04">', "2013/04/04"),
+        ('<meta itemprop="datePublished" content="2011-02-02">', "2011-02-02"),
+        ('<meta name="article:published_time" content="2016-08-08">', "2016-08-08"),
+    ],
+)
+def test_extract_published_at_prefers_the_publication_date_over_other_dates(
+    head, expected
+) -> None:
+    html = (
+        f"<html><head>{head}</head><body>"
+        '<header><time datetime="2026-11-30">Today</time></header></body></html>'
+    )
+    assert _extract_published_at(html) == expected
+
+
 
 def test_site_name_and_published_date_are_read_without_a_beautifulsoup_tree() -> None:
     html = (

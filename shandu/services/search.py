@@ -46,9 +46,19 @@ class SearchHit(BaseModel):
 
 def _host_matches(url: str, domains: Collection[str]) -> bool:
     try:
-        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        host = (urlparse(url).hostname or "").lower()
     except ValueError:
         return False
+    # A trailing dot names the same host, and sites are given in punycode,
+    # so a Unicode host is compared in that form; otherwise either spelling
+    # would slip past --exclude-domain.
+    host = host.rstrip(".")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+    host = host.removeprefix("www.")
     return any(host == domain or host.endswith(f".{domain}") for domain in domains)
 
 

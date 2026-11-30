@@ -191,9 +191,14 @@ class CitationAgent:
                 title = from_url or publisher
             title = self._without_site_suffix(title, publisher, host)
             evidence_ids = sorted({entry.evidence_id for entry in items})
-            keys = self._same_work_keys(url, title, publisher)
+            # A title made from the address carries only its file name, which
+            # repeats across folders (".../2022/annual-report.pdf" and
+            # ".../2023/annual-report.pdf"), so it earns no title keys; the
+            # address itself still merges copies.
+            key_title = "" if from_url and title == from_url else title
+            keys = self._same_work_keys(url, key_title, publisher)
             if final_url and final_url != url:
-                for key in self._same_work_keys(final_url, title, publisher):
+                for key in self._same_work_keys(final_url, key_title, publisher):
                     if key not in keys:
                         keys.append(key)
             ids = {key for key in keys if key[0] in ("doi", "arxiv")}

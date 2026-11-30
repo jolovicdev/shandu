@@ -272,6 +272,18 @@ def test_ledger_names_an_untitled_document_after_its_file() -> None:
     assert citations[0].title == "Informe no confidencial Comite 28A"
 
 
+def test_ledger_keeps_apart_untitled_documents_that_share_a_file_name() -> None:
+    # The scraper titles a page that has no title with its address.
+    first = "https://www.acme-energy.com/investors/2022/annual-report.pdf"
+    second = "https://www.acme-energy.com/investors/2023/annual-report.pdf"
+    evidence = [_record("e1", first, first), _record("e2", second, second)]
+
+    citations = asyncio.run(CitationAgent().build_citations("q", evidence))
+
+    assert [entry.url for entry in citations] == [first, second]
+    assert [entry.title for entry in citations] == ["Annual report", "Annual report"]
+
+
 def test_ledger_caps_lede_length_titles() -> None:
     agent = CitationAgent()
     lede = "Grid operators estimate inertia across interconnected regions in real time " * 6

@@ -146,7 +146,9 @@ class _RunState:
         for item in stored.iterations:
             state.summaries.append(item.synthesis)
             state.record_plan(item.plan)
-        state.research_done = bool(stored.status.get("research_done"))
+        state.research_done = bool(stored.status.get("research_done")) or bool(
+            stored.iterations and stored.iterations[-1].ends_research
+        )
         if stored.iterations:
             state.next_iteration = stored.iterations[-1].index + 1
             counters = stored.iterations[-1].counters
@@ -608,6 +610,13 @@ class LeadOrchestrator:
                         }
                     )
                 state.summaries.append(synthesis)
+                if not plan.continue_loop or not iteration_evidence:
+                    ends_research = True
+                elif request.depth_policy == "adaptive":
+                    previous = state.summaries[-2] if len(state.summaries) > 1 else None
+                    ends_research = not self._adaptive_should_continue(synthesis, previous)
+                else:
+                    ends_research = not synthesis.continue_loop
                 self._store.save_iteration(
                     run_id,
                     CompletedIteration(
@@ -615,6 +624,7 @@ class LeadOrchestrator:
                         plan=plan,
                         synthesis=synthesis,
                         counters=state.counters(),
+                        ends_research=ends_research,
                     ),
                 )
                 synthesis_metrics = with_model_call_count(
@@ -637,16 +647,7 @@ class LeadOrchestrator:
                     ),
                 )
 
-                if not plan.continue_loop:
-                    break
-                if not iteration_evidence:
-                    break
-
-                if request.depth_policy == "adaptive":
-                    previous = state.summaries[-2] if len(state.summaries) > 1 else None
-                    if not self._adaptive_should_continue(synthesis, previous):
-                        break
-                elif not synthesis.continue_loop:
+                if ends_research:
                     break
             if not rewrite:
                 self._store.mark_research_done(run_id)

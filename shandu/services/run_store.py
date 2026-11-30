@@ -34,6 +34,10 @@ class CompletedIteration:
     plan: IterationPlan
     synthesis: IterationSynthesis
     counters: dict[str, Any]
+    # The loop ended after this iteration. Stored with the iteration itself,
+    # so a run interrupted before mark_research_done resumes to the report
+    # instead of into an iteration it had ruled out.
+    ends_research: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +255,7 @@ class RunStore:
                     "plan": iteration.plan.model_dump(mode="json"),
                     "synthesis": iteration.synthesis.model_dump(mode="json"),
                     "counters": iteration.counters,
+                    "ends_research": iteration.ends_research,
                 }
             )
             _write_json(path, rows)
@@ -302,6 +307,7 @@ class RunStore:
                         plan=IterationPlan.model_validate(row["plan"]),
                         synthesis=IterationSynthesis.model_validate(row["synthesis"]),
                         counters=dict(row.get("counters") or {}),
+                        ends_research=row.get("ends_research") is True,
                     )
                 )
             except (KeyError, TypeError, ValueError):

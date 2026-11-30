@@ -364,6 +364,31 @@ def test_report_service_strips_source_column_end_to_end() -> None:
     assert "| A [1] | 10 |" in rendered
 
 
+def test_source_column_of_data_survives_and_link_column_is_dropped() -> None:
+    energy = (
+        "| Source | Share of generation |\n"
+        "| --- | --- |\n"
+        "| Wind | 33% [1] |\n"
+        "| Lignite | 17% [1] |"
+    )
+    links = (
+        "| Model | Score | Sources |\n"
+        "| --- | --- | --- |\n"
+        "| A | 95 | [Epoch](https://epoch.ai/a) |"
+    )
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=f"# Report\n\n{energy}\n\n{links}\n",
+    )
+
+    rendered = ReportService().render(ResearchRequest(query="q"), draft, _single_citation())
+
+    assert energy in rendered
+    assert "| Model | Score |\n| --- | --- |\n| A | 95 |" in rendered
+
+
 def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> None:
     service = ReportService()
     request = ResearchRequest(query="Compare X vs Y")

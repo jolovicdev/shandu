@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,6 +13,7 @@ from .run_store import default_run_store
 # the marker passes run. Null bytes cannot appear in model output, and the
 # token carries no brackets, pipes, or markdown structure the passes scan for.
 _PROTECTED_TEMPLATE = "\x00shandu-protected-{}:\x00"
+_PROTECTED_INDEX = re.compile(_PROTECTED_TEMPLATE.format(r"(\d+)"))
 
 # A line that opens or closes a fenced code block. A fence inside a list item
 # sits at the item's indentation, which can run past three spaces, and one in
@@ -110,7 +111,7 @@ class ReportService:
             else self._render_from_sections(request, draft)
         )
         prose, protected = self._extract_protected_segments(markdown)
-        prose = self._strip_provenance_columns(prose)
+        prose = self._strip_provenance_columns(prose, protected)
         prose = self._strip_horizontal_rules(prose)
         prose = self._strip_references_section(prose, protected)
         body = self._normalize_citation_markers(prose, citations)
@@ -173,7 +174,9 @@ class ReportService:
             )
         return lines
 
-    def _strip_provenance_columns(self, markdown: str) -> str:
+    def _strip_provenance_columns(
+        self, markdown: str, protected: Sequence[str] = ()
+    ) -> str:
         lines = markdown.splitlines()
         output: list[str] = []
         index = 0
@@ -185,7 +188,7 @@ class ReportService:
             block_end = index
             while block_end < len(lines) and self._is_table_row(lines[block_end]):
                 block_end += 1
-            output.extend(self._rewrite_table(lines[index:block_end]))
+            output.extend(self._rewrite_table(lines[index:block_end], protected))
             index = block_end
         return "\n".join(output)
 
@@ -201,7 +204,7 @@ class ReportService:
             for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))
         ]
 
-    def _rewrite_table(self, rows: list[str]) -> list[str]:
+    def _rewrite_table(self, rows: list[str], protected: Sequence[str] = ()) -> list[str]:
         if len(rows) < 2:
             return rows
         header = self._split_row(rows[0])
@@ -222,6 +225,19 @@ class ReportService:
             return rows
 
         marker_pattern = re.compile(r"\[(?:[A-Za-z0-9_-]{1,64}|\d+(?:\s*,\s*\d+)+)\]")
+
+        def cites(cell: str) -> bool:
+            # Stashed links start with "[", stashed code spans with a backtick.
+            return bool(marker_pattern.search(cell)) or any(
+                int(number) < len(protected) and protected[int(number)].startswith("[")
+                for number in _PROTECTED_INDEX.findall(cell)
+            )
+
+        # A column named like provenance that holds no marker or link is data,
+        # such as the energy sources in a generation-mix table, and stays.
+        banned = {index for index in banned if any(cites(cells[index]) for cells in body)}
+        if not banned:
+            return rows
 
         def join(cells: list[str]) -> str:
             return "| " + " | ".join(cells) + " |"

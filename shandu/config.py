@@ -196,6 +196,7 @@ class Config:
 
     def _load_env(self) -> None:
         previous_model = str(self._config["api"].get("model") or "")
+        previous_env = self.get_api_key_env_name()
         model = (os.getenv("SHANDU_MODEL") or os.getenv("OPENAI_MODEL_NAME") or "").strip()
         if model:
             self._config["api"]["model"] = model
@@ -238,6 +239,10 @@ class Config:
         api_key = (os.getenv("SHANDU_API_KEY") or "").strip()
         if api_key:
             self._config["api"]["api_key"] = api_key
+        elif self.get_api_key_env_name() != previous_env:
+            # A saved key belongs to the configured provider; do not carry it
+            # over when the environment selects a different provider.
+            self._config["api"]["api_key"] = ""
 
         storage_dir = (os.getenv("SHANDU_STORAGE_DIR") or "").strip()
         if storage_dir:
@@ -264,10 +269,20 @@ class Config:
 
     def apply_provider_api_key(self, model: str | None = None) -> None:
         with self._lock:
+            default_env = self.get_api_key_env_name()
             env_name = self.get_api_key_env_name(model)
+            configured_key = str(self.get("api", "api_key", "")).strip()
+            has_usable_key = bool(configured_key and not _is_placeholder_api_key(configured_key))
+            if model is None or env_name == default_env:
+                for exported_env, exported_val in list(self._exported_api_keys.items()):
+                    if exported_env != env_name or not has_usable_key:
+                        if os.environ.get(exported_env) == exported_val:
+                            os.environ.pop(exported_env, None)
+                        del self._exported_api_keys[exported_env]
             if not env_name:
                 return
-            configured_key = str(self.get("api", "api_key", "")).strip()
+            if model is not None and env_name != default_env:
+                return
             if not configured_key:
                 return
             if _is_placeholder_api_key(configured_key):

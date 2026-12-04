@@ -124,3 +124,44 @@ def test_cancel_racing_the_tasks_completion_raises_nothing_on_the_loop() -> None
     runner.run(asyncio.sleep(0))
 
     assert callback_errors == []
+
+
+def test_async_runner_handles_invalid_awaitable_and_cancelled_failure() -> None:
+    import gc
+
+    from shandu.runtime.async_runner import AsyncRunner
+
+    runner = AsyncRunner()
+    loop_errors: list[dict] = []
+
+    async def install() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: loop_errors.append(context)
+        )
+
+    runner.run(install())
+
+    # A non-awaitable must fail the future promptly instead of hanging.
+    bad = runner.submit("not-an-awaitable")
+    with pytest.raises(TypeError):
+        bad.result(timeout=2)
+    assert getattr(bad, "_shandu_done").wait(timeout=2)
+
+    # Cancelling a task that raises during cleanup must not log an unretrieved exception.
+    started = threading.Event()
+
+    async def raises_on_cancel() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            raise RuntimeError("cleanup boom")
+
+    future = runner.submit(raises_on_cancel())
+    assert started.wait(timeout=2)
+    runner.cancel_and_wait(future, timeout=2)
+    runner.run(asyncio.sleep(0))
+    gc.collect()
+
+    assert loop_errors == []
+

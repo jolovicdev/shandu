@@ -4,8 +4,9 @@ import asyncio
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+import weakref
 
 from .agents import CitationAgent, LeadAgent, SearchSubagent
 from .agents.auditor import CitationAuditor
@@ -21,8 +22,9 @@ from .interfaces import (
 from .orchestration import LeadOrchestrator
 from .runtime import get_async_runner
 from .runtime.bootstrap import (
+    acquire_bootstrap,
     acquire_bootstrap_run,
-    get_bootstrap,
+    release_bootstrap,
     release_bootstrap_run,
 )
 from .services import AISearchService, ReportService, ScrapeService, SearchService
@@ -50,6 +52,7 @@ class ShanduEngine:
         scrape_service: ScrapeService | None = None,
         scholarly_service: ScholarlySearchService | None = None,
         search_service: SearchService | None = None,
+        _release_runtime: Callable[[], None] | None = None,
     ) -> None:
         self._runtime = runtime
         self._orchestrator = orchestrator
@@ -61,45 +64,53 @@ class ShanduEngine:
             for service in (scrape_service, scholarly_service, search_service)
             if service is not None
         ]
+        self._runtime_finalizer = (
+            weakref.finalize(self, _release_runtime) if _release_runtime is not None else None
+        )
 
     @classmethod
     def from_config(cls, writer_model: str | None = None) -> "ShanduEngine":
-        runtime = get_bootstrap()
-        search_service = SearchService()
-        scrape_service = ScrapeService()
-        scholarly_service = ScholarlySearchService()
-        run_store = RunStore(Path(runtime.settings.storage_dir).expanduser() / "runs")
-        report_service = ReportService()
+        runtime = acquire_bootstrap()
+        try:
+            search_service = SearchService()
+            scrape_service = ScrapeService()
+            scholarly_service = ScholarlySearchService()
+            run_store = RunStore(Path(runtime.settings.storage_dir).expanduser() / "runs")
+            report_service = ReportService()
 
-        lead = LeadAgent(runtime, writer_model=writer_model)
-        subagent = ResearcherByRequest(
-            pipeline=SearchSubagent(
-                runtime, search_service, scrape_service, scholarly_service
-            ),
-            agentic=ResearcherAgent(
-                runtime, search_service, scrape_service, scholarly_service
-            ),
-        )
-        citation = CitationAgent()
-        orchestrator = LeadOrchestrator(
-            lead_agent=lead,
-            search_subagent=subagent,
-            citation_agent=citation,
-            run_store=run_store,
-            report_service=report_service,
-            runtime_settings=asdict(runtime.settings),
-            auditor=CitationAuditor(runtime),
-        )
-        ai_search_service = AISearchService(runtime, search_service, scrape_service)
-        return cls(
-            runtime=runtime,
-            orchestrator=orchestrator,
-            ai_search_service=ai_search_service,
-            run_store=run_store,
-            scrape_service=scrape_service,
-            scholarly_service=scholarly_service,
-            search_service=search_service,
-        )
+            lead = LeadAgent(runtime, writer_model=writer_model)
+            subagent = ResearcherByRequest(
+                pipeline=SearchSubagent(
+                    runtime, search_service, scrape_service, scholarly_service
+                ),
+                agentic=ResearcherAgent(
+                    runtime, search_service, scrape_service, scholarly_service
+                ),
+            )
+            citation = CitationAgent()
+            orchestrator = LeadOrchestrator(
+                lead_agent=lead,
+                search_subagent=subagent,
+                citation_agent=citation,
+                run_store=run_store,
+                report_service=report_service,
+                runtime_settings=asdict(runtime.settings),
+                auditor=CitationAuditor(runtime),
+            )
+            ai_search_service = AISearchService(runtime, search_service, scrape_service)
+            return cls(
+                runtime=runtime,
+                orchestrator=orchestrator,
+                ai_search_service=ai_search_service,
+                run_store=run_store,
+                scrape_service=scrape_service,
+                scholarly_service=scholarly_service,
+                search_service=search_service,
+                _release_runtime=lambda: release_bootstrap(runtime),
+            )
+        except BaseException:
+            release_bootstrap(runtime)
+            raise
 
     async def run(
         self,
@@ -239,17 +250,27 @@ class ShanduEngine:
             )
         )
 
+    def _release_runtime(self) -> None:
+        if self._runtime_finalizer is not None:
+            self._runtime_finalizer()
+
     async def aclose(self) -> None:
         first_error: Exception | None = None
-        for service in self._closables:
-            try:
-                await service.aclose()
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
+        try:
+            for service in self._closables:
+                try:
+                    await service.aclose()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            self._release_runtime()
         if first_error is not None:
             raise first_error
 
     def close(self) -> None:
-        if self._closables:
-            get_async_runner().run(self.aclose())
+        try:
+            if self._closables:
+                get_async_runner().run(self.aclose())
+        finally:
+            self._release_runtime()

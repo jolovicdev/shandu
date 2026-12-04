@@ -51,16 +51,31 @@ class AsyncRunner:
                         close()
                     done.set()
                     return
-                task = loop.create_task(awaitable)
-
-                def _on_task_done(finished: asyncio.Task[Any]) -> None:
+                try:
+                    task = asyncio.ensure_future(awaitable, loop=loop)
+                except BaseException as exc:
+                    close = getattr(awaitable, "close", None)
+                    if callable(close):
+                        close()
                     try:
+                        if not future.done():
+                            future.set_exception(exc)
+                    except concurrent.futures.InvalidStateError:
+                        pass
+                    finally:
+                        done.set()
+                    return
+
+                def _on_task_done(finished: asyncio.Future[Any]) -> None:
+                    try:
+                        # Always retrieve any task exception so cancellation
+                        # racing a failure never logs an unretrieved exception.
+                        exc = None if finished.cancelled() else finished.exception()
                         if future.done():
                             return
                         if finished.cancelled():
                             future.cancel()
                         else:
-                            exc = finished.exception()
                             try:
                                 if exc is not None:
                                     future.set_exception(exc)

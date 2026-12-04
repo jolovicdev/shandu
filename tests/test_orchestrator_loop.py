@@ -1025,3 +1025,74 @@ def test_orchestrator_empty_audit_preserves_citations_and_isolates_callback(tmp_
     assert len(result.citations) == 1
     assert "## References" in result.report_markdown
     assert store.load(result.run_id).status["status"] == "completed"
+
+
+def test_resume_at_report_stage_and_rewrite_report_validation(tmp_path) -> None:
+    from shandu.contracts import RunEvent
+    from shandu.runtime.calls import ProviderRejectedError, _rejection
+    from shandu.services.run_store import CompletedIteration
+
+    rejected = _rejection(
+        'litellm.NotFoundError: {"error": {"message": "The model \\"gpt-9\\" does not exist"}}'
+    )
+    assert rejected is not None
+    assert 'The model "gpt-9" does not exist' in str(rejected)
+
+    store = RunStore(tmp_path / "runs")
+    request = ResearchRequest(query="q", max_iterations=1, parallelism=1)
+    store.create("run1", request, None)
+    store.save_brief("run1", ResearchBrief(scope="q", sub_questions=["q"]))
+    store.save_iteration(
+        "run1",
+        CompletedIteration(
+            index=0,
+            plan=IterationPlan(iteration_index=0, subagent_tasks=[], continue_loop=False),
+            synthesis=IterationSynthesis(summary="done", continue_loop=False),
+            counters={},
+            ends_research=True,
+        ),
+    )
+
+    events: list[RunEvent] = []
+    orch = LeadOrchestrator(
+        lead_agent=FakeLeadAgent(),
+        search_subagent=FakeSearchSubagent(),
+        citation_agent=FakeCitationAgent(),
+        run_store=store,
+        report_service=FakeReportService(),
+    )
+    asyncio.run(orch.resume("run1", progress_callback=events.append))
+    assert events[0].message == "Resuming run at report stage"
+
+    with pytest.raises(ValueError, match="Unknown rewrite_report override"):
+        asyncio.run(orch.rewrite_report("run1", overrides={"writer": "openai/gpt-4o"}))
+
+    with pytest.raises(ValueError):
+        asyncio.run(orch.rewrite_report("run1", overrides={"detail_level": "bogus"}))
+
+    # Parallel fatal errors in one batch must not leak unretrieved task exceptions.
+    loop_errors: list[dict] = []
+
+    class DualRejectSubagent:
+        async def execute_task(self, *args, **kwargs):
+            del args, kwargs
+            raise ProviderRejectedError("key", "bad key")
+
+    async def run_parallel_fatal() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: loop_errors.append(context)
+        )
+        fatal_orch = LeadOrchestrator(
+            lead_agent=ParallelLeadAgent(),
+            search_subagent=DualRejectSubagent(),
+            citation_agent=FakeCitationAgent(),
+            run_store=RunStore(tmp_path / "fatal"),
+            report_service=FakeReportService(),
+        )
+        with pytest.raises(ProviderRejectedError):
+            await fatal_orch.run(ResearchRequest(query="q", max_iterations=1, parallelism=4))
+        await asyncio.sleep(0)
+
+    asyncio.run(run_parallel_fatal())
+    assert loop_errors == []
+

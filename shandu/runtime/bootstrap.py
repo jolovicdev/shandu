@@ -131,16 +131,54 @@ class RuntimeBootstrap:
 _bootstrap: RuntimeBootstrap | None = None
 _bootstrap_lock = threading.Lock()
 _active_runs = 0
+_bootstrap_refs: dict[int, int] = {}
 _retired: list[RuntimeBootstrap] = []
+
+
+def _drain_closable_locked() -> list[RuntimeBootstrap]:
+    if _active_runs > 0:
+        return []
+    closable: list[RuntimeBootstrap] = []
+    still_held: list[RuntimeBootstrap] = []
+    for bootstrap in _retired:
+        if _bootstrap_refs.get(id(bootstrap), 0) > 0:
+            still_held.append(bootstrap)
+        else:
+            closable.append(bootstrap)
+    _retired[:] = still_held
+    return closable
 
 
 def get_bootstrap() -> RuntimeBootstrap:
     global _bootstrap
-    if _bootstrap is None:
-        with _bootstrap_lock:
-            if _bootstrap is None:
-                _bootstrap = RuntimeBootstrap.from_config()
-    return _bootstrap
+    with _bootstrap_lock:
+        if _bootstrap is None:
+            _bootstrap = RuntimeBootstrap.from_config()
+        return _bootstrap
+
+
+def acquire_bootstrap() -> RuntimeBootstrap:
+    """Return the active bootstrap and pin it against premature close."""
+    global _bootstrap
+    with _bootstrap_lock:
+        if _bootstrap is None:
+            _bootstrap = RuntimeBootstrap.from_config()
+        key = id(_bootstrap)
+        _bootstrap_refs[key] = _bootstrap_refs.get(key, 0) + 1
+        return _bootstrap
+
+
+def release_bootstrap(bootstrap: RuntimeBootstrap) -> None:
+    with _bootstrap_lock:
+        key = id(bootstrap)
+        remaining = _bootstrap_refs.get(key, 0) - 1
+        if remaining > 0:
+            _bootstrap_refs[key] = remaining
+        else:
+            _bootstrap_refs.pop(key, None)
+        pending = _drain_closable_locked()
+    for item in pending:
+        _close_bootstrap(item)
 
 
 def acquire_bootstrap_run() -> None:
@@ -153,10 +191,7 @@ def release_bootstrap_run() -> None:
     global _active_runs
     with _bootstrap_lock:
         _active_runs = max(0, _active_runs - 1)
-        if _active_runs > 0:
-            return
-        pending = list(_retired)
-        del _retired[:]
+        pending = _drain_closable_locked()
     for bootstrap in pending:
         _close_bootstrap(bootstrap)
 
@@ -168,7 +203,7 @@ def reset_bootstrap() -> None:
         _bootstrap = None
         if current is None:
             return
-        if _active_runs > 0:
+        if _active_runs > 0 or _bootstrap_refs.get(id(current), 0) > 0:
             _retired.append(current)
             return
     _close_bootstrap(current)

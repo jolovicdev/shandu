@@ -234,12 +234,17 @@ class LeadOrchestrator:
         # The interrupted iteration runs again from its plan, so the pages it
         # read before the interruption must not survive into later loads.
         self._store.drop_evidence_from(run_id, state.next_iteration)
+        start_message = (
+            "Resuming run at report stage"
+            if state.research_done or state.next_iteration >= stored.request.max_iterations
+            else f"Resuming run at iteration {state.next_iteration + 1}"
+        )
         return await self._execute(
             run_id,
             stored.request,
             state,
             progress_callback,
-            f"Resuming run at iteration {state.next_iteration + 1}",
+            start_message,
         )
 
     async def rewrite_report(
@@ -249,9 +254,19 @@ class LeadOrchestrator:
         progress_callback: ProgressCallback | None = None,
     ) -> ResearchRunResult:
         """Write the report again from stored evidence, with request fields
-        such as ``detail_level``, ``writer``, or ``audit`` overridden."""
+        such as ``detail_level`` or ``audit`` overridden."""
         stored = self._store.load(run_id)
-        request = stored.request.model_copy(update=overrides or {})
+        if overrides:
+            unknown = set(overrides) - set(ResearchRequest.model_fields)
+            if unknown:
+                raise ValueError(
+                    f"Unknown rewrite_report override(s): {', '.join(sorted(unknown))}"
+                )
+            request = ResearchRequest.model_validate(
+                {**stored.request.model_dump(), **overrides}
+            )
+        else:
+            request = stored.request
         state = _RunState.from_stored(stored, include_partial=True)
         state.research_done = True
         return await self._execute(
@@ -556,15 +571,18 @@ class LeadOrchestrator:
                             if finished_task.cancelled():
                                 continue
                             exc = finished_task.exception()
-                            if exc is not None and (
-                                isinstance(exc, ProviderRejectedError)
-                                or not isinstance(exc, Exception)
+                            if (
+                                fatal_error is None
+                                and exc is not None
+                                and (
+                                    isinstance(exc, ProviderRejectedError)
+                                    or not isinstance(exc, Exception)
+                                )
                             ):
                                 fatal_error = exc
-                                for sibling in pending:
-                                    sibling.cancel()
-                                break
                         if fatal_error is not None:
+                            for sibling in pending:
+                                sibling.cancel()
                             break
                 finally:
                     if pending:
@@ -578,6 +596,9 @@ class LeadOrchestrator:
                 iteration_evidence: list[EvidenceRecord] = []
                 task_errors = 0
                 for finished_task in running_tasks:
+                    if finished_task.cancelled():
+                        task_errors += 1
+                        continue
                     exc = finished_task.exception()
                     if exc is not None:
                         task_errors += 1

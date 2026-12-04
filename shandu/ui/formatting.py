@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 _AUDIT_LABELS = {
@@ -65,4 +66,10 @@ def event_reason(payload: dict[str, Any], limit: int = 160) -> str:
 def rewrite_task_label(message: str, task_id: str, label: str) -> str:
     if not task_id or not label or task_id not in message:
         return message
-    return message.replace(f"Task {task_id}", label).replace(task_id, label)
+    escaped = re.escape(task_id)
+    updated, replaced = re.subn(
+        rf"\bTask {escaped}(?!\w)", lambda _: label, message, count=1
+    )
+    if replaced:
+        return updated
+    return re.sub(rf"(?<!\w){escaped}(?!\w)", lambda _: label, message, count=1)

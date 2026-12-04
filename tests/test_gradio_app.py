@@ -610,3 +610,11 @@ def test_citation_links_skip_code_fenced_in_list_items_and_quotes() -> None:
     assert "1. Load the cache [[1]](#ref-1)." in body
     assert "    cache = layers[1]\n" in body
     assert "> sizes = [1]\n" in body
+
+
+def test_gradio_error_message_non_empty_and_show_report_js_keeps_running_title() -> None:
+    from shandu.ui.gradio import layout as gradio_layout
+
+    assert gradio_layout._error_message(TimeoutError()) == "TimeoutError"
+    assert ".shandu-strip.is-running" in gradio_layout._SHOW_REPORT_JS
+

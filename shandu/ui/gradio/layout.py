@@ -121,6 +121,9 @@ _START_RUN_JS = """
 """
 _SHOW_REPORT_JS = """
 () => {
+  if (document.querySelector(".shandu-strip.is-running")) {
+    return;
+  }
   const completed = document.querySelector(".shandu-strip.is-complete");
   const title = completed ? document.querySelector(".shandu-doc-title") : null;
   const target = title || (completed ? document.querySelector(".shandu-report") : null);
@@ -378,7 +381,7 @@ def build_gui() -> gr.Blocks:
         save_button.click(
             fn=_save_action,
             inputs=config_inputs,
-            outputs=[save_message, masthead, api_key_env, api_key_value],
+            outputs=[save_message, masthead, api_key_env, api_key_value, model, max_tokens],
             concurrency_id="shandu_runtime",
             concurrency_limit=1,
         )
@@ -505,6 +508,8 @@ def _save_action(
             value=saved.api_key_env, placeholder=infer_api_key_env_name(saved.model)
         ),
         "",
+        saved.model,
+        saved.max_tokens,
     )
 
 
@@ -699,9 +704,11 @@ def _run_action(
                 error_box["error"] = _error_message(exc)
                 error_box["detail"] = f"{type(exc).__name__}: {exc}"
             finally:
-                if engine is not None:
-                    engine.close()
-                event_queue.put(None)
+                try:
+                    if engine is not None:
+                        engine.close()
+                finally:
+                    event_queue.put(None)
 
         worker = threading.Thread(target=run_worker, daemon=True)
         worker.start()
@@ -761,7 +768,7 @@ def _error_message(exc: Exception) -> str:
     for name, message in _ERROR_HINTS:
         if type(exc).__name__ == name or f"litellm.{name}" in str(exc):
             return message
-    return str(exc)
+    return " ".join(str(exc).split()) or type(exc).__name__
 
 
 def _refresh_library() -> tuple[Any, Any]:

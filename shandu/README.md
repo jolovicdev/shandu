@@ -1,4 +1,4 @@
-# Shandu Package Architecture (4.0.0)
+# Shandu Package Architecture
 
 ## Component Map
 

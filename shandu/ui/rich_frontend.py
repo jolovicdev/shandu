@@ -755,7 +755,11 @@ class ShanduUI:
             row("model calls", str(model_calls), "number")
         fallbacks = stats.get("agent_fallbacks")
         if isinstance(fallbacks, int) and fallbacks > 0:
-            row("fallbacks", f"{fallbacks} model calls fell back to a simpler answer", "warn")
+            row(
+                "fallbacks",
+                f"{_count(fallbacks, 'model call', 'model calls')} fell back to a simpler answer",
+                "warn",
+            )
         metered_calls = stats.get("metered_calls", stats.get("llm_calls"))
         coverage = str(stats.get("cost_coverage", "")).strip()
         if isinstance(metered_calls, int) and metered_calls > 0:
@@ -827,9 +831,12 @@ class ShanduUI:
             url = Text(source.url, style="label", no_wrap=True, overflow="ellipsis")
             url.stylize(Style(link=source.url))
             table.add_row(f"[{index}]", Group(Text(source.title, style="accent"), url))
+        remainder = len(result.sources) - 10
+        if remainder > 0:
+            table.add_row("", Text(f"and {remainder} more", style="muted"))
         if table.row_count == 0:
             table.add_row("", "No sources")
-        return self._section("Sources", table)
+        return self._section("Sources", table, str(len(result.sources)))
 
     def success(self, message: str) -> Text:
         return Text.assemble(("✓ ", "ok"), (message, "accent"))

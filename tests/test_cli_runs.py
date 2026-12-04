@@ -662,3 +662,82 @@ def test_resume_counts_iterations_from_where_the_stored_run_stopped(monkeypatch)
 
     assert result.exit_code == 0, result.output
     assert "ITERATION 2 OF 3" in cards[0]
+
+
+def test_configure_ignores_placeholder_key_and_clamps_out_of_range_defaults(monkeypatch) -> None:
+    from shandu import cli as cli_module
+
+    monkeypatch.setattr(cli_module.config, "save", lambda: None)
+    monkeypatch.setattr(cli_module, "reset_bootstrap", lambda: None)
+    monkeypatch.setattr(cli_module.config, "apply_provider_api_key", lambda: None)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "your_provider_api_key_here")
+
+    orig_model = config.get("api", "model")
+    orig_key = config.get("api", "api_key")
+    orig_temp = config.get("api", "temperature")
+    orig_tokens = config.get("api", "max_tokens")
+    orig_iters = config.get("orchestration", "max_iterations")
+    orig_par = config.get("orchestration", "parallelism")
+    try:
+        config.set("api", "model", "deepseek/deepseek-flash")
+        config.set("api", "api_key", "")
+        config.set("api", "temperature", 9.0)
+        config.set("api", "max_tokens", 0)
+        config.set("orchestration", "max_iterations", 99)
+        config.set("orchestration", "parallelism", 99)
+
+        # Accept every default with Enter.
+        result = CliRunner(mix_stderr=False).invoke(cli, ["configure"], input="\n" * 7)
+
+        assert result.exit_code == 0, result.output
+        assert "already available" not in result.stdout
+        assert config.get("api", "temperature") == 2.0
+        assert config.get("api", "max_tokens") == 1
+        assert config.get("orchestration", "max_iterations") == 8
+        assert config.get("orchestration", "parallelism") == 8
+    finally:
+        config.set("api", "model", orig_model)
+        config.set("api", "api_key", orig_key)
+        config.set("api", "temperature", orig_temp)
+        config.set("api", "max_tokens", orig_tokens)
+        config.set("orchestration", "max_iterations", orig_iters)
+        config.set("orchestration", "parallelism", orig_par)
+
+
+def test_report_strips_blank_model_and_names_configured_writer_role_key(monkeypatch) -> None:
+    seen: dict[str, object] = {}
+
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        del run_id, overrides, progress_callback
+        raise ProviderRejectedError("key", "Invalid API key")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+
+    def from_config(cls, writer_model=None):
+        seen["writer_model"] = writer_model
+        return engine
+
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(from_config))
+    orig_model = config.get("api", "model")
+    orig_models = config.get("api", "models")
+    try:
+        config.set("api", "model", "deepseek/deepseek-flash")
+        config.set("api", "models", {"writer": "anthropic/claude-sonnet-4"})
+
+        result = CliRunner(mix_stderr=False).invoke(cli, ["report", "c6e2", "--model", "   "])
+
+        assert result.exit_code == 1
+        assert seen["writer_model"] is None
+        assert "anthropic/claude-sonnet-4" in result.stdout
+        assert "ANTHROPIC_API_KEY" in result.stderr
+    finally:
+        config.set("api", "model", orig_model)
+        config.set("api", "models", orig_models)
+

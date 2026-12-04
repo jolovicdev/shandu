@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import cast
 
@@ -153,7 +152,7 @@ def save_configuration(
     config.apply_provider_api_key()
     if not resolved_env:
         return f"Saved. Model {model_text}; its provider manages the key."
-    if os.getenv(resolved_env, "").strip():
+    if config.has_api_key():
         return f"Saved. Model {model_text}; the API key is in {resolved_env}."
     return (
         f"Saved. Model {model_text}; no API key yet. Paste one above or set {resolved_env}."

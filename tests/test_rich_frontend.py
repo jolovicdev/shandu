@@ -479,3 +479,40 @@ def test_snapshot_advances_to_cite_on_early_stop_and_summary_avoids_none_counts(
     text = _summary_text(cost_coverage="partial", usd_spent=0.05)
     assert "$0.0500" in text
     assert "None of None" not in text
+
+
+def test_rewrite_task_label_handles_numeric_and_short_ids_and_ui_pluralization() -> None:
+    from shandu.contracts import AISearchResult, AISearchSource
+    from shandu.ui.formatting import rewrite_task_label
+
+    assert rewrite_task_label("Task 1 started", "1", "Subagent 1") == "Subagent 1 started"
+    assert (
+        rewrite_task_label("Task 1 searching query", "1", "Subagent 10")
+        == "Subagent 10 searching query"
+    )
+    assert (
+        rewrite_task_label("Task a extracted page", "a", "Subagent 1")
+        == "Subagent 1 extracted page"
+    )
+    assert (
+        rewrite_task_label("Task search searching query", "search", "Subagent 1")
+        == "Subagent 1 searching query"
+    )
+
+    assert "1 model call fell back to a simpler answer" in _summary_text(agent_fallbacks=1)
+    assert "2 model calls fell back to a simpler answer" in _summary_text(agent_fallbacks=2)
+
+    console = Console(record=True, width=100)
+    ai = AISearchResult(
+        query="q",
+        answer_markdown="# A",
+        sources=[
+            AISearchSource(title=f"Title {i}", url=f"https://example.com/{i}", snippet="s")
+            for i in range(12)
+        ],
+    )
+    console.print(ShanduUI(console=console).sources(ai))
+    rendered = console.export_text()
+    assert "and 2 more" in rendered
+    assert "12" in rendered
+

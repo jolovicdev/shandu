@@ -22,7 +22,12 @@ from rich.markup import escape
 from rich.text import Text
 
 from . import __version__
-from .config import api_key_env_to_keep, config, infer_api_key_env_name
+from .config import (
+    _is_placeholder_api_key,
+    api_key_env_to_keep,
+    config,
+    infer_api_key_env_name,
+)
 from .contracts import DEPTH_PRESETS, ReportLength, ResearchDepth, ResearchRequest, ResearchRunResult, RunEvent
 from .engine import ShanduEngine
 from .interfaces import DepthPolicy, DetailLevel
@@ -81,6 +86,23 @@ def _bound(field: str, name: str) -> Any:
         if hasattr(constraint, name):
             return getattr(constraint, name)
     return None
+
+
+def _clamp_int(value: int, low: int | float | None, high: int | float | None) -> int:
+    if low is not None:
+        value = max(int(low), value)
+    if high is not None:
+        value = min(int(high), value)
+    return value
+
+
+def _configured_writer_model() -> str:
+    models = config.get("api", "models", {})
+    if isinstance(models, dict):
+        raw = models.get("writer")
+        if isinstance(raw, str):
+            return raw.strip()
+    return ""
 
 
 def _count_range(field: str) -> click.IntRange:
@@ -249,8 +271,10 @@ def configure() -> None:
     resolved_env = api_key_env or inferred_env_name
     same_provider_env = resolved_env == previous_env
     existing_key = str(config.get("api", "api_key", "")).strip()
-    key_in_env = bool(resolved_env and os.getenv(resolved_env, "").strip())
-    if resolved_env and (key_in_env or (existing_key and same_provider_env)):
+    usable_saved = bool(existing_key and not _is_placeholder_api_key(existing_key))
+    env_value = os.getenv(resolved_env, "").strip() if resolved_env else ""
+    key_in_env = bool(env_value and not _is_placeholder_api_key(env_value))
+    if resolved_env and (key_in_env or (usable_saved and same_provider_env)):
         console.print(
             f"[muted]{escape(resolved_env)} already available (env or saved config). "
             "Leave value empty to keep current key.[/]"
@@ -261,25 +285,38 @@ def configure() -> None:
         show_default=False,
         hide_input=True,
     ).strip()
+    temp_default = max(
+        0.0, min(2.0, _safe_float(config.get("api", "temperature", 0.2), 0.2))
+    )
     temperature = click.prompt(
         "Temperature",
-        default=_safe_float(config.get("api", "temperature", 0.2), 0.2),
+        default=temp_default,
         type=click.FloatRange(0.0, 2.0),
     )
     max_tokens = click.prompt(
         "Max tokens",
-        default=_safe_int(config.get("api", "max_tokens", 32768), 32768),
+        default=max(1, _safe_int(config.get("api", "max_tokens", 32768), 32768)),
         type=click.IntRange(min=1),
     )
+    iter_range = _count_range("max_iterations")
     max_iterations = click.prompt(
         "Default max iterations",
-        default=_safe_int(config.get("orchestration", "max_iterations", 2), 2),
-        type=_count_range("max_iterations"),
+        default=_clamp_int(
+            _safe_int(config.get("orchestration", "max_iterations", 2), 2),
+            iter_range.min,
+            iter_range.max,
+        ),
+        type=iter_range,
     )
+    par_range = _count_range("parallelism")
     parallelism = click.prompt(
         "Default subagents",
-        default=_safe_int(config.get("orchestration", "parallelism", 3), 3),
-        type=_count_range("parallelism"),
+        default=_clamp_int(
+            _safe_int(config.get("orchestration", "parallelism", 3), 3),
+            par_range.min,
+            par_range.max,
+        ),
+        type=par_range,
     )
 
     config.set("api", "model", model)
@@ -717,12 +754,15 @@ def _resume_hint(run_id: str, again: str = "resume", flags: str = "") -> str:
 def _rejection_fix(exc: ProviderRejectedError, writer_model: str | None = None) -> str:
     if exc.kind == "key":
         variable = config.get_api_key_env_name() or "the provider's key variable"
-        # A writer model given on the command line bills its own provider,
-        # whose key the saved settings may not hold.
-        writer_variable = config.get_api_key_env_name(writer_model) if writer_model else ""
+        # A writer model from --model or SHANDU_MODEL_WRITER bills its own
+        # provider, whose key the saved settings may not hold.
+        effective_writer = writer_model or _configured_writer_model()
+        writer_variable = (
+            config.get_api_key_env_name(effective_writer) if effective_writer else ""
+        )
         if writer_variable and writer_variable != variable:
             return (
-                f"Set the key for {writer_model} in {writer_variable}. The other calls use "
+                f"Set the key for {effective_writer} in {writer_variable}. The other calls use "
                 f"{variable}, which `shandu configure` sets; `shandu info` shows what is in use."
             )
         return f"Set the key with `shandu configure` or in {variable}; `shandu info` shows what is in use."
@@ -788,7 +828,7 @@ def resume_command(
             lambda on_event: engine.resume(run_id, progress_callback=on_event),
             diag,
             verbose,
-            phase="plan",
+            phase="brief" if stored.brief is None and not stored.iteration_summaries else "plan",
             # The card counts from the iteration after the last stored one;
             # a run with every iteration done shows its last.
             first_round=min(len(stored.iteration_summaries), request.max_iterations - 1),
@@ -822,6 +862,7 @@ def report_command(
     json_output: bool,
 ) -> None:
     """Rewrite a run's report from its stored evidence, without new searches."""
+    model = (model or "").strip() or None
     diag = err_console if (json_output and not output) else console
     with closing(ShanduEngine.from_config(writer_model=model)) as engine:
         run_id, _ = _resolve_run(engine, run_id)
@@ -840,12 +881,13 @@ def report_command(
             *(("--json-output",) if json_output else ()),
         ]
         _play_intro(diag, json_output)
+        display_model = model or _configured_writer_model() or str(config.get("api", "model"))
         diag.print(
             ui.header(
                 request.query,
                 [
                     f"rewriting report {run_id[:8]}",
-                    model or str(config.get("api", "model")),
+                    display_model,
                     _length_label(detail_level or request.detail_level),
                 ],
             )

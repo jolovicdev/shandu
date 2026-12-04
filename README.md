@@ -70,7 +70,7 @@ Open `http://127.0.0.1:7860`, type a question, and click **Research**. While a r
 
 ![Live research run in progress showing Events and Subagents](assets/main.png)
 
-Open **Options** under the question to override depth, researcher mode, report length, USD cap, site allow/deny lists, publication start date, or citation auditing for a single run. Open **Settings** on the right to save your default model, API key, and orchestration limits. Recent runs sit right below the composer and open in one click without blocking an active run.
+Open **Options** under the question to override depth, researcher mode, report length, USD cap, site allow/deny lists, publication start date, or citation auditing for a single run. Open **Settings** on the right to save your default model, API key, and orchestration limits. Recent runs sit right below the composer and open in one click (or in another tab without queuing behind an active run).
 
 ![Web GUI Options drawer and Settings sidebar](assets/options-settings.png)
 

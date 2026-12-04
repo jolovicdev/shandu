@@ -55,7 +55,7 @@ def _host_matches(url: str, domains: Collection[str]) -> bool:
     host = host.rstrip(".")
     if not host.isascii():
         try:
-            host = host.encode("idna").decode("ascii")
+            host = host.encode("idna").decode("ascii").rstrip(".")
         except UnicodeError:
             pass
     host = host.removeprefix("www.")

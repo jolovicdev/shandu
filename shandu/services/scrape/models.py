@@ -45,8 +45,6 @@ class _ExtractionResult:
 @dataclass(slots=True)
 class _FetchResult:
     page: ScrapedPage
-    status: int | None = None
-    fetch_error: str | None = None
     retryable: bool = False
     retry_after: float | None = None
 

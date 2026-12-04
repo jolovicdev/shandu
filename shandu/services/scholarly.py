@@ -30,7 +30,10 @@ _ARXIV_INTERVAL_SECONDS = 3.0
 _PUBMED_INTERVAL_SECONDS = 0.5
 _SNIPPET_CHARS = 400
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
-_SITE_OPERATOR = re.compile(r"\s*-?\bsite:\S+", re.IGNORECASE)
+_SITE_OPERATOR = re.compile(r"(?<!\w)-?site:[^\s()\[\]]+", re.IGNORECASE)
+_EMPTY_GROUP = re.compile(r"\(\s*(?:(?:OR|AND)\s*)*\)", re.IGNORECASE)
+_LEADING_BOOL = re.compile(r"\(\s*(?:OR|AND)\b", re.IGNORECASE)
+_TRAILING_BOOL = re.compile(r"\b(?:OR|AND)\s*\)", re.IGNORECASE)
 # -site: excludes a site, so it never chooses an index; a closing
 # parenthesis or comma after a site belongs to the query around it.
 _SITE = re.compile(r"(?<![-\w])site:([^\s()\[\],;]+)", re.IGNORECASE)
@@ -80,6 +83,15 @@ class _Throttle:
             if delay > 0:
                 await asyncio.sleep(delay)
             self._last = time.monotonic()
+
+
+def _strip_site_operators(query: str) -> str:
+    cleaned = _SITE_OPERATOR.sub("", query)
+    cleaned = _EMPTY_GROUP.sub(" ", cleaned)
+    cleaned = _LEADING_BOOL.sub("(", cleaned)
+    cleaned = _TRAILING_BOOL.sub(")", cleaned)
+    cleaned = _EMPTY_GROUP.sub(" ", cleaned)
+    return " ".join(cleaned.split()) or query
 
 
 def _clean(text: Any) -> str:
@@ -140,15 +152,16 @@ class ScholarlySearchService:
         return self._errors.get(f"{query}:{max_results}")
 
     async def search(self, query: str, max_results: int) -> list[SearchHit]:
-        terms = _SITE_OPERATOR.sub("", query).strip() or query
+        terms = _strip_site_operators(query)
         providers = {
             "arxiv": self._search_arxiv,
             "openalex": self._search_openalex,
             "pubmed": self._search_pubmed,
         }
         sites = [
-            site.split("/", 1)[0].lower().rstrip(".").removeprefix("www.")
+            cleaned
             for site in _SITE.findall(query)
+            if (cleaned := site.split("/", 1)[0].lower().rstrip(".").removeprefix("www."))
         ]
         if sites:
             providers = {
@@ -236,11 +249,14 @@ class ScholarlySearchService:
     async def _get(self, url: str, params: dict[str, Any]) -> str:
         loop = asyncio.get_running_loop()
         if self._session is None or self._session.closed or self._session_loop is not loop:
+            old = self._session
             self._session = aiohttp.ClientSession(
                 timeout=_TIMEOUT,
                 headers={"User-Agent": "shandu (+https://github.com/jolovicdev/shandu)"},
             )
             self._session_loop = loop
+            if old is not None and not old.closed:
+                await old.close()
         session = self._session
         throttle = self._throttle_for(url)
         if throttle is not None:

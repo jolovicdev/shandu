@@ -528,3 +528,45 @@ def test_audit_preserves_inline_code_brackets_in_verdict_and_masking() -> None:
     ]
     outcome = asyncio.run(CitationAuditor(runtime).audit(line, cits, evs))
     assert outcome.verdicts[0].sentence == "Call `fn[0](` safely (see docs) for details ."
+
+
+def test_auditor_code_span_punctuation_leading_marker_and_timeout(monkeypatch) -> None:
+    # A code span starting with punctuation after a period stays in the same sentence.
+    units = _cited_units("See foo. `!= 0` is false [1].")
+    assert [(u.text, u.citation_ids) for u in units] == [
+        ("See foo. `!= 0` is false [1].", (1,))
+    ]
+
+    # Stripping an unsupported marker at the start of a line leaves no leading space.
+    class StripFirstDesk:
+        async def arun(self, worker, job):
+            del worker, job
+            return SimpleNamespace(
+                status="completed",
+                data=_AuditPayload(
+                    units=[
+                        _UnitVerdict(
+                            unit_id=1,
+                            markers=[_MarkerVerdict(citation_id=1, verdict="unsupported")],
+                        )
+                    ]
+                ),
+                metrics={},
+            )
+
+    outcome = asyncio.run(
+        _auditor(StripFirstDesk()).audit("[1] Opening claim.\n\n## References\n- **[1]**", _CITATIONS[:1], _EVIDENCE[:1])
+    )
+    assert outcome.markdown.splitlines()[0] == "Opening claim."
+
+    # A timed-out batch records a clean message without a dangling colon.
+    monkeypatch.setattr("shandu.runtime.calls.STRUCTURED_CALL_SECONDS", 0.01)
+
+    class HangDesk:
+        async def arun(self, worker, job):
+            del worker, job
+            await asyncio.sleep(3600)
+
+    timed_out = asyncio.run(_auditor(HangDesk()).audit(_REPORT, _CITATIONS, _EVIDENCE))
+    assert timed_out.failures == ("citation audit batch timed out",)
+

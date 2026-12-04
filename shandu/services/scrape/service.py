@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import random
 import re
 import socket
@@ -198,6 +199,7 @@ def canonicalize_url(url: str) -> str:
         return ""
     try:
         parts = urlsplit(cleaned)
+        _ = parts.port
     except ValueError:
         return ""
     scheme = parts.scheme.lower()
@@ -239,7 +241,7 @@ def _parse_retry_after(header: str | None) -> float | None:
         seconds = float(text)
     except ValueError:
         return None
-    if seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         return None
     return min(seconds, _MAX_RETRY_AFTER_SECONDS)
 
@@ -272,6 +274,8 @@ class ScrapeService:
                 continue
             seen.add(url)
             normalized.append(url)
+        if not normalized:
+            return [], 0
         session = await self._shared_session()
         tasks = [self.scrape(url, session=session) for url in normalized]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -609,8 +613,11 @@ class ScrapeService:
         session = self._session
         if session is not None and not session.closed and self._session_loop is loop:
             return session
+        old = session
         self._session = await self._get_session()
         self._session_loop = loop
+        if old is not None and not old.closed:
+            await old.close()
         return self._session
 
     async def aclose(self) -> None:

@@ -131,13 +131,13 @@ def _site_key(record: EvidenceRecord) -> str:
         if not raw:
             continue
         try:
-            host = (urlsplit(raw).hostname or "").lower().removeprefix("www.")
+            host = (urlsplit(raw).hostname or "").lower().rstrip(".").removeprefix("www.")
         except ValueError:
             host = ""
         if host:
             return host
     if record.domain:
-        return record.domain.split(":", 1)[0].lower().removeprefix("www.")
+        return record.domain.split(":", 1)[0].lower().rstrip(".").removeprefix("www.")
     return record.requested_url
 
 
@@ -164,6 +164,7 @@ def _organization(site: str) -> str:
     """The registrable domain behind a host, so that one organization's
     subdomains (an article's PubMed abstract and its PMC full text, a site's
     mobile pages) count as one source."""
+    site = site.rstrip(".")
     labels = site.split(".")
     if len(labels) <= 2 or all(label.isdigit() for label in labels):
         return site

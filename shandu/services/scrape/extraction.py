@@ -237,9 +237,13 @@ def _extract_with_bs4(html: str) -> _ExtractionResult:
     blocks = _soup_to_blocks(section)
     total_words = len(" ".join(b.text for b in blocks).split())
     if total_words < 120:
-        blocks = []
-        for line in _clean_blocks(line for line in section.get_text("\n").splitlines()):
-            blocks.append(ContentBlock(type="paragraph", text=line))
+        fallback_blocks = [
+            ContentBlock(type="paragraph", text=line)
+            for line in _clean_blocks(line for line in section.get_text("\n").splitlines())
+        ]
+        fallback_words = len(" ".join(b.text for b in fallback_blocks).split())
+        if fallback_words > total_words:
+            blocks = fallback_blocks
 
     text = "\n".join(b.text for b in blocks).strip()
     if len(text) > _MAX_EXTRACTED_CHARS:
@@ -281,11 +285,19 @@ def _extract_html(
         result = _extract_with_bs4(html)
     doc = document if document is not None else _parse_html(html)
     result.site_name = _extract_site_name(html, document=doc)
-    result.published_at = (
-        _arxiv_stamp_date(html)
-        or result.published_at
-        or _extract_published_at(html, document=doc)
-    )
+    is_latexml = "ltx_document" in html or "ltx_title_document" in html
+    if is_latexml:
+        result.published_at = (
+            _arxiv_stamp_date(html)
+            or result.published_at
+            or _extract_published_at(html, document=doc)
+        )
+    else:
+        result.published_at = (
+            result.published_at
+            or _extract_published_at(html, document=doc)
+            or _arxiv_stamp_date(html)
+        )
     if "ltx_title_document" in html:
         result.title = _latexml_title(html, document=doc) or result.title
     return result
@@ -528,6 +540,22 @@ def _iter_docx_blocks(container: Any, qn: Any) -> Iterable[Any]:
                 yield from _iter_docx_blocks(content, qn)
 
 
+def _docx_paragraph_text(paragraph: Any, qn: Any) -> str:
+    w_t = qn("w:t")
+    w_br = qn("w:br")
+    w_cr = qn("w:cr")
+    w_tab = qn("w:tab")
+    parts: list[str] = []
+    for node in paragraph.iter():
+        if node.tag == w_t:
+            parts.append(node.text or "")
+        elif node.tag in (w_br, w_cr):
+            parts.append("\n")
+        elif node.tag == w_tab:
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
 def _parse_docx(data: bytes) -> _ExtractionResult:
     try:
         _check_zip_size(data)
@@ -542,21 +570,20 @@ def _parse_docx(data: bytes) -> _ExtractionResult:
             if chars >= _MAX_EXTRACTED_CHARS:
                 break
             if child.tag == qn("w:p"):
-                pending = [
-                    "".join(
-                        node.text or "" for node in child.iter(qn("w:t"))
-                    ).strip()
-                ]
+                pending = [_docx_paragraph_text(child, qn)]
             else:
                 pending = []
                 for row in child.findall(qn("w:tr")):
-                    cells = [
-                        "".join(
-                            node.text or "" for node in cell.iter(qn("w:t"))
-                        ).strip()
-                        for cell in row.findall(qn("w:tc"))
-                    ]
-                    cells = [cell for cell in cells if cell]
+                    cells: list[str] = []
+                    for cell in row.findall(qn("w:tc")):
+                        paragraphs = [
+                            text
+                            for p in cell.findall(qn("w:p"))
+                            if (text := _docx_paragraph_text(p, qn))
+                        ]
+                        cell_text = " ".join(paragraphs) if paragraphs else _docx_paragraph_text(cell, qn)
+                        if cell_text:
+                            cells.append(cell_text)
                     if cells:
                         pending.append(" | ".join(cells))
             for line in pending:
@@ -691,10 +718,14 @@ def _extract_links(
         return []
     for tag in doc.xpath("//nav|//header|//footer|//aside|//script|//style"):
         tag.drop_tree()
-    base_host = (urlsplit(base_url).hostname or "").removeprefix("www.")
+    try:
+        base_host = (urlsplit(base_url).hostname or "").lower().rstrip(".").removeprefix("www.")
+        resolve_from = base_url
+    except ValueError:
+        base_host = ""
+        resolve_from = ""
     # A <base href> sets what relative links resolve against, as a browser
     # reads them; the page's own host still decides which links are internal.
-    resolve_from = base_url
     base = doc.find(".//base[@href]")
     if base is not None:
         try:
@@ -714,7 +745,9 @@ def _extract_links(
             url = urljoin(resolve_from, href.strip()).split("#", 1)[0]
             if not url.lower().startswith(("http://", "https://")) or url in seen:
                 continue
-            host = (urlsplit(url).hostname or "").removeprefix("www.")
+            host = (urlsplit(url).hostname or "").lower().rstrip(".").removeprefix("www.")
+            if not host:
+                continue
         except ValueError:
             continue
         text = " ".join(anchor.text_content().split())

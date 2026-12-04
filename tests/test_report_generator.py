@@ -772,3 +772,37 @@ def test_report_strips_out_of_range_references_and_keeps_spacing_and_newlines() 
     assert "[1]\n\n[1]" in rendered.markdown
     assert "| a \\| b [1] | 10 |" in rendered.markdown
     assert "Hallucinated source" not in rendered.markdown
+
+
+def test_table_en_dash_range_and_quoted_fence_inside_code_fence() -> None:
+    citations = [
+        CitationEntry(
+            citation_id=n,
+            evidence_ids=[f"e{n}"],
+            url=f"https://example.com/{n}",
+            title=f"Source {n}",
+            publisher="example.com",
+            accessed_at="2026-11-27",
+        )
+        for n in range(1, 5)
+    ]
+    md = (
+        "# Report\n\n"
+        "| Model | Score | Source |\n"
+        "|---|---|---|\n"
+        "| A | 95 | [2\u20134] |\n\n"
+        "```markdown\n"
+        "> ```\n"
+        "> arr[99]\n"
+        "> ```\n"
+        "```\n"
+    )
+    rendered = ReportService().render_result(
+        ResearchRequest(query="q"),
+        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
+        citations,
+    )
+    assert "| Source |" not in rendered.markdown
+    assert "| A [1][2][3] | 95 |" in rendered.markdown
+    assert "> arr[99]" in rendered.markdown
+

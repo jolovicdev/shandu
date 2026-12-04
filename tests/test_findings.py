@@ -292,6 +292,8 @@ def test_coverage_counts_one_organizations_subdomains_as_one_site() -> None:
     assert support("pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov") == ("moderate", 1)
     assert support("en.wikipedia.org", "en.m.wikipedia.org") == ("moderate", 1)
     assert support("bbc.co.uk", "news.bbc.co.uk") == ("moderate", 1)
+    assert support("bbc.co.uk.", "news.bbc.co.uk.") == ("moderate", 1)
+    assert support("docs.example.com.", "example.com") == ("moderate", 1)
     assert support("www.nature.com", "nature.com") == ("moderate", 1)
     # Different sites, including two on one hosting platform, stay apart.
     assert support("bbc.co.uk", "theguardian.co.uk") == ("strong", 2)

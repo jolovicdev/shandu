@@ -69,20 +69,29 @@ def _field(label: str, value: object, extra_class: str = "") -> str:
 def _outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
     fence_char = ""
     fence_len = 0
+    fence_quotes = 0
     for index, line in enumerate(lines):
         # The renderer's notion of a fence, so code it left untouched (also
         # under a list item or in a block quote) is not linked here either.
         match = FENCE_LINE.match(line)
         if match:
-            marker, info = match.group(1), match.group(2)
+            prefix, marker, info = match.group(1), match.group(2), match.group(3)
+            quote_depth = prefix.count(">")
             if fence_char:
-                if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                if (
+                    quote_depth == fence_quotes
+                    and marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and not info.strip()
+                ):
                     fence_char = ""
                     fence_len = 0
+                    fence_quotes = 0
                 continue
             if not (marker[0] == "`" and "`" in info):
                 fence_char = marker[0]
                 fence_len = len(marker)
+                fence_quotes = quote_depth
                 continue
         if not fence_char:
             yield index, line

@@ -19,7 +19,7 @@ _PROTECTED_INDEX = re.compile(_PROTECTED_TEMPLATE.format(r"(\d+)"))
 # sits at the item's indentation, which can run past three spaces, and one in
 # a block quote follows its ">" marks. The citation auditor shares this so both
 # passes see the same code as code.
-FENCE_LINE = re.compile(r"^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})(.*)$")
+FENCE_LINE = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})(.*)$")
 
 # Inline code spans pair identical backtick runs; the backreference keeps
 # double-backtick spans containing single backticks intact.
@@ -224,7 +224,9 @@ class ReportService:
         if any(len(cells) != len(header) for cells in body):
             return rows
 
-        marker_pattern = re.compile(r"\[(?:[A-Za-z0-9_-]{1,64}|\d+(?:\s*,\s*\d+)+)\]")
+        marker_pattern = re.compile(
+            r"\[(?:\d+[ \t]*[-\u2013][ \t]*\d+|[A-Za-z0-9_-]{1,64}|\d+(?:\s*,\s*\d+)+)\]"
+        )
 
         def cites(cell: str) -> bool:
             # Stashed links start with "[", stashed code spans with a backtick.
@@ -360,16 +362,23 @@ class ReportService:
         fence: list[str] = []
         fence_char = ""
         fence_len = 0
+        fence_quotes = 0
         for line in markdown.splitlines(keepends=True):
             line_body = line.rstrip("\r\n")
             line_end = line[len(line_body) :]
             fence_match = FENCE_LINE.match(line_body)
             if fence_match:
-                marker, info = fence_match.group(1), fence_match.group(2)
+                prefix, marker, info = (
+                    fence_match.group(1),
+                    fence_match.group(2),
+                    fence_match.group(3),
+                )
+                quote_depth = prefix.count(">")
                 if fence_char:
                     fence.append(line)
                     if (
-                        marker[0] == fence_char
+                        quote_depth == fence_quotes
+                        and marker[0] == fence_char
                         and len(marker) >= fence_len
                         and not info.strip()
                     ):
@@ -383,10 +392,12 @@ class ReportService:
                         fence = []
                         fence_char = ""
                         fence_len = 0
+                        fence_quotes = 0
                     continue
                 if not (marker[0] == "`" and "`" in info):
                     fence_char = marker[0]
                     fence_len = len(marker)
+                    fence_quotes = quote_depth
                     fence.append(line)
                     continue
             if fence_char:

@@ -55,8 +55,6 @@ def test_arxiv_abstract_url_fetches_the_pdf() -> None:
         fetched.append((url, request_url))
         return _FetchResult(
             ScrapedPage(requested_url=url, url=request_url, title="t", text="t", domain="d"),
-            status=200,
-            fetch_error=None,
             retryable=False,
         )
 
@@ -278,3 +276,47 @@ def test_domain_scheduler_serves_one_event_loop_after_another() -> None:
 
     asyncio.run(run())
     asyncio.run(run())
+
+
+def test_retry_after_non_finite_bad_ports_empty_batch_and_loop_switch_session_close() -> None:
+    from shandu.services.scrape.service import _parse_retry_after, canonicalize_url
+
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("NaN") is None
+    assert _parse_retry_after("inf") is None
+    assert _parse_retry_after("5") == 5.0
+
+    assert canonicalize_url("https://example.com:abc/path") == ""
+    assert canonicalize_url("https://example.com:99999/path") == ""
+    assert canonicalize_url("https://example.com:443/path") == "https://example.com:443/path"
+
+    service = ScrapeService()
+    created: list[object] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def fake_get_session() -> object:
+        s = FakeSession()
+        created.append(s)
+        return s
+
+    service._get_session = fake_get_session  # type: ignore[assignment]
+
+    # Empty scrape_many batch does not allocate a session.
+    assert asyncio.run(service.scrape_many([])) == ([], 0)
+    assert created == []
+
+    # Switching event loops closes the previous session.
+    s1 = asyncio.run(service._shared_session())
+    assert s1.closed is False
+    s2 = asyncio.run(service._shared_session())
+    assert s1.closed is True
+    assert s2 is not s1 and s2.closed is False
+    asyncio.run(service.aclose())
+    assert s2.closed is True
+

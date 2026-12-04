@@ -911,3 +911,54 @@ def test_extraction_latexml_xml_declaration_empty_time_and_captcha_order() -> No
     assert _detect_fetch_error(big_captcha, "verify human") == "captcha"
     latin1 = "caf\xe9".encode("latin-1")
     assert "café" in _safe_decode(latin1, None)
+
+
+def test_bs4_keeps_short_structured_page_and_non_arxiv_keeps_pub_date() -> None:
+    from shandu.services.scrape.extraction import _extract_links, _extract_with_bs4, _parse_docx
+
+    # Short structured page with lines under 35 chars must not be wiped to empty_content.
+    short_html = (
+        "<html><head><title>Metrics</title></head><body><main>"
+        "<h1>Latency</h1><p>P50: 12 ms</p><p>P99: 45 ms</p>"
+        "<table><tr><th>Mode</th><th>ms</th></tr><tr><td>Fast</td><td>12</td></tr></table>"
+        "</main></body></html>"
+    )
+    res = _extract_with_bs4(short_html)
+    assert "P50: 12 ms" in res.text
+    assert "Fast | 12" in res.text
+
+    # Non-arXiv article citing an arXiv version stamp keeps its own publication date.
+    blog_body = " ".join(["This 2026 review evaluates prior quantization studies in depth."] * 15)
+    blog_html = (
+        '<html><head><meta property="article:published_time" content="2026-05-15">'
+        "<title>2026 Quantization Review</title></head><body><article>"
+        f"<p>{blog_body} See arXiv:2309.17453v4 [cs.CL] 07 Apr 2024 for details.</p>"
+        "</article></body></html>"
+    )
+    assert _extract_html(blog_html).published_at == "2026-05-15"
+
+    # Hostless http:///path links are dropped, and malformed base_url does not crash.
+    links = _extract_links(
+        '<html><body><a href="http:///path">triple slash</a>'
+        '<a href="https://good.example/doc">valid target</a></body></html>',
+        "http://[invalid",
+    )
+    assert [link.url for link in links] == ["https://good.example/doc"]
+
+    # DOCX table cells with multiple paragraphs and <w:br/> keep word separation.
+    from docx import Document
+
+    doc = Document()
+    p = doc.add_paragraph("Line one")
+    p.runs[0].add_break()
+    p.add_run("Line two")
+    table = doc.add_table(rows=1, cols=1)
+    cell = table.cell(0, 0)
+    cell.text = "First para"
+    cell.add_paragraph("Second para")
+    buf = io.BytesIO()
+    doc.save(buf)
+    parsed = _parse_docx(buf.getvalue())
+    assert "Line one\nLine two" in parsed.text
+    assert "First para Second para" in parsed.text
+

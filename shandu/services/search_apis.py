@@ -97,8 +97,11 @@ class ApiSearchClient:
     async def _request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         if self._session is None or self._session.closed or self._session_loop is not loop:
+            old = self._session
             self._session = aiohttp.ClientSession(timeout=_TIMEOUT)
             self._session_loop = loop
+            if old is not None and not old.closed:
+                await old.close()
         async with self._session.request(method, url, **kwargs) as response:
             response.raise_for_status()
             payload = await response.json(content_type=None)

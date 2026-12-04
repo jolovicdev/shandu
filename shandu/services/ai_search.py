@@ -43,6 +43,23 @@ class AISearchService:
             seen_keys.add(key)
             unique_hits.append((key, hit))
 
+        if not unique_hits:
+            empty_stats: dict[str, object] = {"sources": 0, "scraped_pages": 0}
+            error_for = getattr(self._search, "last_error_for", None)
+            search_error = (
+                error_for(query, effective_max_results)
+                if callable(error_for)
+                else getattr(self._search, "last_error", None)
+            )
+            if search_error:
+                empty_stats["search_error"] = search_error
+            return AISearchResult(
+                query=query,
+                answer_markdown=f"# {query}\n\nNo search results were returned for this query.",
+                sources=[],
+                run_stats=empty_stats,
+            )
+
         urls = [hit.url for _, hit in unique_hits[: max(1, min(max_pages, 10))]]
         scraped_pages, scrape_missed = await self._scrape.scrape_many(urls)
         scraped_by_url = {page.requested_url: page for page in scraped_pages}
@@ -61,23 +78,6 @@ class AISearchService:
                     snippet=snippet,
                     text_excerpt=excerpt,
                 )
-            )
-
-        if not sources:
-            empty_stats: dict[str, object] = {"sources": 0, "scraped_pages": 0}
-            error_for = getattr(self._search, "last_error_for", None)
-            search_error = (
-                error_for(query, effective_max_results)
-                if callable(error_for)
-                else getattr(self._search, "last_error", None)
-            )
-            if search_error:
-                empty_stats["search_error"] = search_error
-            return AISearchResult(
-                query=query,
-                answer_markdown=f"# {query}\n\nNo search results were returned for this query.",
-                sources=[],
-                run_stats=empty_stats,
             )
 
         min_words = self._word_target(detail_level)

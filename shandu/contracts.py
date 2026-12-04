@@ -135,7 +135,13 @@ class ResearchRequest(BaseModel):
             except ValueError:
                 host = ""
             # A site's subdomains match it anyway, so a wildcard adds nothing.
-            host = host.removeprefix("*.").removeprefix("www.")
+            host = host.removeprefix("*.").rstrip(".")
+            if host and not host.isascii():
+                try:
+                    host = host.encode("idna").decode("ascii").rstrip(".")
+                except UnicodeError:
+                    host = ""
+            host = host.removeprefix("www.")
             if not _SITE_NAME.fullmatch(host):
                 raise ValueError(f"{domain!r} is not a site name; give one like nature.com")
             if host not in hosts:

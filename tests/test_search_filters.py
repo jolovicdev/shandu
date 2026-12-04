@@ -247,14 +247,18 @@ def test_domain_filters_ignore_ports_and_schemes() -> None:
     [
         "https://bad.org./page",
         "https://www.bad.org./page",
+        "https://bad.org\u3002/page",
         "https://пример.рф/page",
+        "https://пример.рф\u3002/page",
         "https://news.ПРИМЕР.рф/page",
     ],
 )
 def test_domain_filters_hold_for_trailing_dot_and_unicode_hosts(url: str) -> None:
-    excluded = ResearchRequest(query="q", exclude_domains=["bad.org", "xn--e1afmkfd.xn--p1ai"])
-    included = ResearchRequest(query="q", include_domains=["bad.org", "xn--e1afmkfd.xn--p1ai"])
+    excluded = ResearchRequest(query="q", exclude_domains=["bad.org.", "пример.рф"])
+    included = ResearchRequest(query="q", include_domains=["bad.org", "*.пример.рф."])
 
+    assert excluded.exclude_domains == ["bad.org", "xn--e1afmkfd.xn--p1ai"]
+    assert included.include_domains == ["bad.org", "xn--e1afmkfd.xn--p1ai"]
     assert not SearchSubagent._in_scope(url, None, excluded)
     assert SearchSubagent._in_scope(url, None, included)
 

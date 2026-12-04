@@ -163,7 +163,8 @@ def test_site_operators_limit_a_query_to_the_indexes_that_can_serve_them(
         ("q -site:nih.gov site:arxiv.org", {"arxiv", "openalex"}, "q"),
         ("q site:nih.gov,", {"openalex", "pubmed"}, "q"),
         ("q site:arxiv.org.", {"arxiv", "openalex"}, "q"),
-        ("q (site:nature.com OR site:arxiv.org)", {"arxiv", "openalex"}, None),
+        ("q (site:nature.com OR site:arxiv.org)", {"arxiv", "openalex"}, "q"),
+        ("q site:.", {"arxiv", "openalex", "pubmed"}, "q"),
     ],
 )
 def test_excluded_sites_and_trailing_punctuation_never_route_a_query(

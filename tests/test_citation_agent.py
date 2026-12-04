@@ -388,3 +388,28 @@ def test_citation_agent_math_title_cjk_title_and_arxiv_doi_merge() -> None:
     citations = asyncio.run(agent.build_citations("q", [ev1, ev2]))
     assert len(citations) == 1
     assert citations[0].publisher == "arxiv.org"
+
+
+def test_citation_agent_jp_second_level_suffix_and_arxiv_host_boundary() -> None:
+    agent = CitationAgent()
+    nhk = _record(
+        "e1",
+        "https://www3.nhk.or.jp/news/html/20260101/k1001.html",
+        "Major Grid Modernization Announced for Northern Japan - NHK World",
+    )
+    real_arxiv = _record(
+        "e2",
+        "https://arxiv.org/abs/2501.01234",
+        "Original Paper Title",
+    )
+    lookalike = _record(
+        "e3",
+        "https://notarxiv.org/abs/2501.01234",
+        "Unrelated Page on Lookalike Domain",
+    )
+
+    citations = asyncio.run(agent.build_citations("q", [nhk, real_arxiv, lookalike]))
+
+    assert citations[0].title == "Major Grid Modernization Announced for Northern Japan"
+    assert len(citations) == 3
+

@@ -194,7 +194,15 @@ class SearchSubagent:
         self._search = search_service
         self._scrape = scrape_service
         self._scholarly = scholarly_service
-        self._extract_semaphore = asyncio.Semaphore(_EXTRACTION_CONCURRENCY)
+        self._extract_semaphore: asyncio.Semaphore | None = None
+        self._extract_semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+    def _loop_extract_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._extract_semaphore is None or self._extract_semaphore_loop is not loop:
+            self._extract_semaphore = asyncio.Semaphore(_EXTRACTION_CONCURRENCY)
+            self._extract_semaphore_loop = loop
+        return self._extract_semaphore
 
     async def execute_task(
         self,
@@ -228,10 +236,10 @@ class SearchSubagent:
         def page_key(url: str) -> str:
             return self._canonicalize_url(url) or url
 
-        per_query: list[list[dict[str, str]]] = []
+        per_query: list[list[dict[str, Any]]] = []
         seen: set[str] = set()
         for (query, _, _), (hits, _) in zip(searches, outcomes):
-            entries: list[dict[str, str]] = []
+            entries: list[dict[str, Any]] = []
             for hit in hits:
                 hit_key = page_key(hit.url)
                 if hit_key in seen:
@@ -243,12 +251,13 @@ class SearchSubagent:
                         "title": hit.title,
                         "snippet": hit.snippet,
                         "query": query,
+                        "published_at": getattr(hit, "published_at", None),
                     }
                 )
             per_query.append(entries)
 
         # Round-robin across queries so later queries survive the page cap.
-        interleaved: list[dict[str, str]] = []
+        interleaved: list[dict[str, Any]] = []
         for round_hits in zip_longest(*per_query):
             for entry in round_hits:
                 if entry is not None:
@@ -341,7 +350,7 @@ class SearchSubagent:
             },
         )
         pages_by_url = {page.requested_url: page for page in pages}
-        hits_by_url: dict[str, dict[str, str]] = {}
+        hits_by_url: dict[str, dict[str, Any]] = {}
         for entry in all_hits:
             hits_by_url[entry["url"]] = entry
             canonical_hit_url = self._canonicalize_url(entry["url"])
@@ -351,15 +360,23 @@ class SearchSubagent:
         skipped_pages = {
             id(page) for page in (*too_old, *out_of_scope_redirects, *duplicate_redirects)
         }
-        evidence: list[EvidenceRecord] = await asyncio.gather(
-            *(
+        extract_tasks = [
+            asyncio.create_task(
                 self._page_evidence(
                     task, page, hits_by_url.get(page.requested_url), progress_callback, brief
                 )
-                for page in pages
-                if id(page) not in skipped_pages
             )
-        )
+            for page in pages
+            if id(page) not in skipped_pages
+        ]
+        try:
+            evidence: list[EvidenceRecord] = list(await asyncio.gather(*extract_tasks))
+        except BaseException:
+            for pending_task in extract_tasks:
+                if not pending_task.done():
+                    pending_task.cancel()
+            await asyncio.gather(*extract_tasks, return_exceptions=True)
+            raise
 
         for url in urls:
             canonical_url = canonical_urls.get(url, url)
@@ -643,10 +660,10 @@ class SearchSubagent:
     async def _rank_candidates(
         self,
         task: SubagentTask,
-        candidates: list[dict[str, str]],
+        candidates: list[dict[str, Any]],
         limit: int,
         progress_callback: SearchTraceCallback | None = None,
-    ) -> list[dict[str, str]]:
+    ) -> list[dict[str, Any]]:
         """Order candidates by expected value for the task.
 
         Search rank says little about which hit carries the evidence the task
@@ -659,12 +676,14 @@ class SearchSubagent:
             "task_focus": task.focus,
             "task_expected_output": task.expected_output,
             "select": limit,
+            "today": date.today().isoformat(),
             "candidates": [
                 {
                     "id": index,
                     "url": entry["url"],
                     "title": entry["title"],
                     "snippet": entry["snippet"][:300],
+                    "published_at": entry.get("published_at"),
                 }
                 for index, entry in enumerate(candidates)
             ],
@@ -746,7 +765,7 @@ class SearchSubagent:
         )
         llm_usage: dict[str, Any] | None = None
         try:
-            async with self._extract_semaphore:
+            async with self._loop_extract_semaphore():
                 report = await structured_call(self._runtime, worker, job)
             llm_usage = collect_llm_usage(report)
             if report.status == "completed" and isinstance(report.data, _ExtractionPayload):

@@ -289,6 +289,7 @@ class LeadAgent:
             "detail_level": request.detail_level,
             "prior_summaries": [summary.model_dump(mode="json") for summary in prior_summaries],
             "memory_context": memory_context,
+            "today": date.today().isoformat(),
         }
         worker = Worker(
             name="LeadPlanner",
@@ -310,9 +311,10 @@ class LeadAgent:
                     iteration=iteration,
                     sub_question_count=len(brief.sub_questions) if brief else 0,
                 )
-                # An empty plan is the planner's stop signal; tasks that all
-                # lack a focus are a malformed plan.
-                if tasks or not report.data.subagent_tasks:
+                # An empty plan is the planner's stop signal only when it also
+                # asked to stop; empty tasks with continue_loop=True or tasks
+                # that all lack a focus are a malformed plan.
+                if tasks or (not report.data.subagent_tasks and not report.data.continue_loop):
                     return IterationPlan(
                         iteration_index=iteration,
                         goals=report.data.goals,
@@ -362,6 +364,7 @@ class LeadAgent:
             "detail_level": request.detail_level,
             "iteration_evidence": compacted_evidence,
             "prior_summaries": [summary.model_dump(mode="json") for summary in prior_summaries],
+            "today": date.today().isoformat(),
         }
         worker = Worker(
             name="LeadSynthesizer",
@@ -411,12 +414,17 @@ class LeadAgent:
 
         fallback_summary = "No structured synthesis available; using deterministic fallback."
         continue_loop = iteration + 1 < request.max_iterations and bool(iteration_evidence)
+        stop_reason = (
+            None
+            if continue_loop
+            else ("No evidence collected" if not iteration_evidence else "Iteration budget reached")
+        )
         return IterationSynthesis(
             summary=fallback_summary,
             key_findings=[entry.get("snippet", "") for entry in iteration_evidence[:5]],
             open_questions=[],
             continue_loop=continue_loop,
-            stop_reason=None if continue_loop else "Iteration budget reached",
+            stop_reason=stop_reason,
         )
 
     async def build_final_report(

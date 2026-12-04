@@ -190,16 +190,20 @@ class ResearcherAgent(SearchSubagent):
                 },
             )
             if page is None or page.fetch_error is not None:
+                claimed.discard(canonical)
                 reply = f"Could not read the page ({page.fetch_error if page else 'scrape_failed'})."
             elif out_of_scope:
+                claimed.discard(canonical)
                 reply = "Redirected outside the allowed domains; choose another source."
             elif already_read:
+                claimed.discard(canonical)
                 reply = replies.get(
                     final_canonical,
                     "Already read in this run; its evidence reaches the report. "
                     "Choose another source.",
                 )
             elif too_old:
+                claimed.discard(canonical)
                 reply = "The page is dated before the research cutoff; choose another source."
             else:
                 claimed.add(final_canonical)
@@ -213,8 +217,14 @@ class ResearcherAgent(SearchSubagent):
                         task, page, hit_info, progress_callback, brief
                     )
                 except ProviderRejectedError as exc:
+                    claimed.discard(canonical)
+                    claimed.discard(final_canonical)
                     provider_error = exc
                     return "Provider rejected the model call. Stop calling tools."
+                except BaseException:
+                    claimed.discard(canonical)
+                    claimed.discard(final_canonical)
+                    raise
                 evidence.append(record)
                 reply = json.dumps(
                     {
@@ -287,7 +297,7 @@ class ResearcherAgent(SearchSubagent):
             raise
         except TimeoutError:
             if provider_error is not None:
-                raise provider_error
+                raise provider_error from None
             failure = "researcher loop timed out"
             logger.warning("Researcher loop timed out on %s", task.task_id)
         except Exception as exc:

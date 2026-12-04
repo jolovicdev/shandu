@@ -41,8 +41,8 @@ _MIN_CROSS_SITE_TITLE_LEN = 40
 _SITE_SUFFIX = re.compile(r"^(?P<head>.*\S)\s+[|\-–—]\s+(?P<tail>[^|\-–—]+)$")
 # Words a site or journal name may carry in lower case.
 _NAME_CONNECTORS = frozenset({"&", "a", "and", "at", "de", "du", "for", "in", "la", "of", "on", "the", "und"})
-# A country's second level, as in bbc.co.uk, which is not the site's brand.
-_SECOND_LEVELS = frozenset({"ac", "co", "com", "edu", "gov", "net", "org"})
+# A country's second level, as in bbc.co.uk or nhk.or.jp, which is not the site's brand.
+_SECOND_LEVELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"})
 
 
 def _reads_as_a_name(text: str) -> bool:
@@ -104,11 +104,15 @@ class CitationAgent:
     @staticmethod
     def _same_work_keys(url: str, title: str, publisher: str) -> list[tuple[str, str]]:
         parsed = urlparse(url)
-        host = parsed.netloc.lower().removeprefix("www.")
+        host = (parsed.hostname or parsed.netloc).lower().rstrip(".").removeprefix("www.")
         path = unquote(parsed.path).rstrip("/")
         keys: list[tuple[str, str]] = []
         doi = _DOI.search(path)
-        arxiv = _ARXIV_ID.search(path) if host.endswith("arxiv.org") else None
+        arxiv = (
+            _ARXIV_ID.search(path)
+            if host == "arxiv.org" or host.endswith(".arxiv.org")
+            else None
+        )
         if doi:
             value = _PREPRINT_VERSION.sub(r"\1", _DOI_VIEW_SUFFIX.sub("", doi.group(0).lower()))
             if value.startswith("10.48550/arxiv."):
@@ -169,14 +173,19 @@ class CitationAgent:
         accessed = date.today().isoformat()
         for url, items in grouped.items():
             first = items[0]
-            raw_host = urlparse(url).netloc.lower().removeprefix("www.")
+            raw_host = (urlparse(url).hostname or urlparse(url).netloc).lower().rstrip(".").removeprefix("www.")
             final_url = first.final_url or ""
             effective_url = (
                 final_url
                 if final_url and raw_host in _REDIRECTOR_HOSTS
                 else url
             )
-            host = urlparse(effective_url).netloc.lower().removeprefix("www.")
+            host = (
+                (urlparse(effective_url).hostname or urlparse(effective_url).netloc)
+                .lower()
+                .rstrip(".")
+                .removeprefix("www.")
+            )
             publisher = first.site_name or host or "unknown"
             title = self._sanitize_title(first.title, "")
             from_url = self._title_from_url(effective_url)

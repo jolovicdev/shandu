@@ -472,3 +472,40 @@ def test_researcher_propagates_provider_rejected_from_read_page() -> None:
                 ResearchRequest(query="q", researcher="agentic"),
             )
         )
+
+
+def test_researcher_failed_read_does_not_poison_shared_claimed_urls() -> None:
+    class FailingScrape:
+        async def scrape_many(self, urls):
+            return [
+                ScrapedPage(
+                    requested_url=urls[0],
+                    url=urls[0],
+                    title=urls[0],
+                    text="",
+                    domain="example.com",
+                    fetch_error="blocked_403",
+                )
+            ], 1
+
+    async def script(tools, replies):
+        replies.append(await tools["read_page"](url=_BLOG))
+
+    shared: set[str] = set()
+    desk1 = _ModelDesk(script)
+    asyncio.run(
+        _researcher(desk1, scrape=FailingScrape()).execute_task(
+            "run:r", _task(), ResearchRequest(query="q"), extracted_urls=shared
+        )
+    )
+    assert _BLOG not in shared
+
+    desk2 = _ModelDesk(script)
+    asyncio.run(
+        _researcher(desk2, scrape=FailingScrape()).execute_task(
+            "run:r", _task(), ResearchRequest(query="q"), extracted_urls=shared
+        )
+    )
+    assert "Could not read" in desk2.replies[0]
+    assert "Already read" not in desk2.replies[0]
+

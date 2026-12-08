@@ -4,10 +4,8 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from blackgeorge import Desk
-from blackgeorge.memory.sqlite import SQLiteMemoryStore
 import litellm
 
 from ..config import DEFAULT_MODEL, DEFAULT_STORAGE_DIR, ROLES, config
@@ -39,42 +37,30 @@ class RuntimeBootstrap:
         litellm.suppress_debug_info = True
         storage = Path(settings.storage_dir).expanduser()
         storage.mkdir(parents=True, exist_ok=True)
-        memory_path = storage / "memory.db"
-        self.memory_store = SQLiteMemoryStore(str(memory_path))
-        try:
-            self.desk = Desk(
-                model=settings.model,
-                temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
-                storage_dir=str(storage),
-                structured_output_retries=settings.structured_output_retries,
-                max_iterations=settings.max_iterations,
-                max_tool_calls=settings.max_tool_calls,
-                num_retries=settings.num_retries,
-                max_context_messages=settings.max_context_messages,
-                respect_context_window=True,
-                memory_store=self.memory_store,
-            )
-        except BaseException:
-            self.memory_store.close()
-            raise
+        self.settings.storage_dir = str(storage)
+        self.desk = Desk(
+            model=settings.model,
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens,
+            storage_dir=str(storage),
+            structured_output_retries=settings.structured_output_retries,
+            max_iterations=settings.max_iterations,
+            max_tool_calls=settings.max_tool_calls,
+            num_retries=settings.num_retries,
+            max_context_messages=settings.max_context_messages,
+            respect_context_window=True,
+        )
         try:
             self.desk.event_bus.subscribe("llm.completed", self.cost_tracker.handle_event)
         except Exception:
             logger.warning("Failed to subscribe cost tracker to llm.completed", exc_info=True)
 
     def close(self) -> None:
-        try:
-            self.desk.close()
-        finally:
-            self.memory_store.close()
+        self.desk.close()
 
     @classmethod
     def from_config(cls) -> "RuntimeBootstrap":
-        def lookup(section: str, key: str, default: Any) -> Any:
-            return config.get(section, key, default)
-
-        raw_models = lookup("api", "models", {})
+        raw_models = config.get("api", "models", {})
         role_models = (
             {
                 role: model.strip()
@@ -86,18 +72,18 @@ class RuntimeBootstrap:
         )
         return cls(
             RuntimeSettings(
-                model=str(lookup("api", "model", DEFAULT_MODEL)),
-                temperature=float(lookup("api", "temperature", 0.2)),
-                max_tokens=int(lookup("api", "max_tokens", 32768)),
-                storage_dir=str(lookup("runtime", "storage_dir", DEFAULT_STORAGE_DIR)),
+                model=str(config.get("api", "model", DEFAULT_MODEL)),
+                temperature=float(config.get("api", "temperature", 0.2)),
+                max_tokens=int(config.get("api", "max_tokens", 32768)),
+                storage_dir=str(config.get("runtime", "storage_dir", DEFAULT_STORAGE_DIR)),
                 structured_output_retries=int(
-                    lookup("runtime", "structured_output_retries", 3)
+                    config.get("runtime", "structured_output_retries", 3)
                 ),
-                max_iterations=int(lookup("runtime", "max_iterations", 12)),
-                max_tool_calls=int(lookup("runtime", "max_tool_calls", 24)),
-                num_retries=int(lookup("runtime", "num_retries", 2)),
+                max_iterations=int(config.get("runtime", "max_iterations", 12)),
+                max_tool_calls=int(config.get("runtime", "max_tool_calls", 24)),
+                num_retries=int(config.get("runtime", "num_retries", 2)),
                 max_context_messages=int(
-                    lookup("runtime", "max_context_messages", 30)
+                    config.get("runtime", "max_context_messages", 30)
                 ),
                 role_models=role_models,
             )
@@ -145,16 +131,54 @@ class RuntimeBootstrap:
 _bootstrap: RuntimeBootstrap | None = None
 _bootstrap_lock = threading.Lock()
 _active_runs = 0
+_bootstrap_refs: dict[int, int] = {}
 _retired: list[RuntimeBootstrap] = []
+
+
+def _drain_closable_locked() -> list[RuntimeBootstrap]:
+    if _active_runs > 0:
+        return []
+    closable: list[RuntimeBootstrap] = []
+    still_held: list[RuntimeBootstrap] = []
+    for bootstrap in _retired:
+        if _bootstrap_refs.get(id(bootstrap), 0) > 0:
+            still_held.append(bootstrap)
+        else:
+            closable.append(bootstrap)
+    _retired[:] = still_held
+    return closable
 
 
 def get_bootstrap() -> RuntimeBootstrap:
     global _bootstrap
-    if _bootstrap is None:
-        with _bootstrap_lock:
-            if _bootstrap is None:
-                _bootstrap = RuntimeBootstrap.from_config()
-    return _bootstrap
+    with _bootstrap_lock:
+        if _bootstrap is None:
+            _bootstrap = RuntimeBootstrap.from_config()
+        return _bootstrap
+
+
+def acquire_bootstrap() -> RuntimeBootstrap:
+    """Return the active bootstrap and pin it against premature close."""
+    global _bootstrap
+    with _bootstrap_lock:
+        if _bootstrap is None:
+            _bootstrap = RuntimeBootstrap.from_config()
+        key = id(_bootstrap)
+        _bootstrap_refs[key] = _bootstrap_refs.get(key, 0) + 1
+        return _bootstrap
+
+
+def release_bootstrap(bootstrap: RuntimeBootstrap) -> None:
+    with _bootstrap_lock:
+        key = id(bootstrap)
+        remaining = _bootstrap_refs.get(key, 0) - 1
+        if remaining > 0:
+            _bootstrap_refs[key] = remaining
+        else:
+            _bootstrap_refs.pop(key, None)
+        pending = _drain_closable_locked()
+    for item in pending:
+        _close_bootstrap(item)
 
 
 def acquire_bootstrap_run() -> None:
@@ -167,10 +191,7 @@ def release_bootstrap_run() -> None:
     global _active_runs
     with _bootstrap_lock:
         _active_runs = max(0, _active_runs - 1)
-        if _active_runs > 0:
-            return
-        pending = list(_retired)
-        del _retired[:]
+        pending = _drain_closable_locked()
     for bootstrap in pending:
         _close_bootstrap(bootstrap)
 
@@ -182,7 +203,7 @@ def reset_bootstrap() -> None:
         _bootstrap = None
         if current is None:
             return
-        if _active_runs > 0:
+        if _active_runs > 0 or _bootstrap_refs.get(id(current), 0) > 0:
             _retired.append(current)
             return
     _close_bootstrap(current)

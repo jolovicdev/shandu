@@ -26,9 +26,13 @@ _REDIRECTOR_HOSTS = frozenset({"doi.org", "dx.doi.org"})
 # A "#" after a capital is part of a name such as C#.
 _HEADING_ANCHOR = re.compile(r"(?:\s*\u00b6|(?<=\w\w)#)$")
 # Copies of one paper share a DOI or an arXiv id, and a publisher's PDF sits
-# beside its HTML page with ".pdf" added.
+# beside its HTML page with ".pdf" added. bioRxiv and medRxiv add ".full" or
+# ".abstract" instead.
 _DOI = re.compile(r"10\.\d{4,9}/[^\s?#]+", re.IGNORECASE)
-_DOI_VIEW_SUFFIX = re.compile(r"(?:\.pdf|/(?:full|pdf|epdf|abstract|fulltext))+$")
+_DOI_VIEW_SUFFIX = re.compile(r"(?:\.pdf|\.full|\.abstract|/(?:full|pdf|epdf|abstract|fulltext))+$")
+# bioRxiv and medRxiv (DOI prefix 10.1101) serve each version of a preprint
+# at its DOI plus "v1", "v2", ...; the DOI itself names the work.
+_PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 _ARXIV_ID = re.compile(r"\d{4}\.\d{4,5}")
 # The same long title on two sites names one work, such as a paper on its
 # journal's site and on PubMed Central.
@@ -37,8 +41,8 @@ _MIN_CROSS_SITE_TITLE_LEN = 40
 _SITE_SUFFIX = re.compile(r"^(?P<head>.*\S)\s+[|\-–—]\s+(?P<tail>[^|\-–—]+)$")
 # Words a site or journal name may carry in lower case.
 _NAME_CONNECTORS = frozenset({"&", "a", "and", "at", "de", "du", "for", "in", "la", "of", "on", "the", "und"})
-# A country's second level, as in bbc.co.uk, which is not the site's brand.
-_SECOND_LEVELS = frozenset({"ac", "co", "com", "edu", "gov", "net", "org"})
+# A country's second level, as in bbc.co.uk or nhk.or.jp, which is not the site's brand.
+_SECOND_LEVELS = frozenset({"ac", "co", "com", "edu", "go", "gov", "ne", "net", "or", "org"})
 
 
 def _reads_as_a_name(text: str) -> bool:
@@ -100,13 +104,17 @@ class CitationAgent:
     @staticmethod
     def _same_work_keys(url: str, title: str, publisher: str) -> list[tuple[str, str]]:
         parsed = urlparse(url)
-        host = parsed.netloc.lower().removeprefix("www.")
+        host = (parsed.hostname or parsed.netloc).lower().rstrip(".").removeprefix("www.")
         path = unquote(parsed.path).rstrip("/")
         keys: list[tuple[str, str]] = []
         doi = _DOI.search(path)
-        arxiv = _ARXIV_ID.search(path) if host.endswith("arxiv.org") else None
+        arxiv = (
+            _ARXIV_ID.search(path)
+            if host == "arxiv.org" or host.endswith(".arxiv.org")
+            else None
+        )
         if doi:
-            value = _DOI_VIEW_SUFFIX.sub("", doi.group(0).lower())
+            value = _PREPRINT_VERSION.sub(r"\1", _DOI_VIEW_SUFFIX.sub("", doi.group(0).lower()))
             if value.startswith("10.48550/arxiv."):
                 arxiv_id = re.sub(r"v\d+$", "", value.removeprefix("10.48550/arxiv."))
                 keys.append(("arxiv", arxiv_id))
@@ -165,14 +173,19 @@ class CitationAgent:
         accessed = date.today().isoformat()
         for url, items in grouped.items():
             first = items[0]
-            raw_host = urlparse(url).netloc.lower().removeprefix("www.")
+            raw_host = (urlparse(url).hostname or urlparse(url).netloc).lower().rstrip(".").removeprefix("www.")
             final_url = first.final_url or ""
             effective_url = (
                 final_url
                 if final_url and raw_host in _REDIRECTOR_HOSTS
                 else url
             )
-            host = urlparse(effective_url).netloc.lower().removeprefix("www.")
+            host = (
+                (urlparse(effective_url).hostname or urlparse(effective_url).netloc)
+                .lower()
+                .rstrip(".")
+                .removeprefix("www.")
+            )
             publisher = first.site_name or host or "unknown"
             title = self._sanitize_title(first.title, "")
             from_url = self._title_from_url(effective_url)
@@ -187,9 +200,14 @@ class CitationAgent:
                 title = from_url or publisher
             title = self._without_site_suffix(title, publisher, host)
             evidence_ids = sorted({entry.evidence_id for entry in items})
-            keys = list(self._same_work_keys(url, title, publisher))
+            # A title made from the address carries only its file name, which
+            # repeats across folders (".../2022/annual-report.pdf" and
+            # ".../2023/annual-report.pdf"), so it earns no title keys; the
+            # address itself still merges copies.
+            key_title = "" if from_url and title == from_url else title
+            keys = self._same_work_keys(url, key_title, publisher)
             if final_url and final_url != url:
-                for key in self._same_work_keys(final_url, title, publisher):
+                for key in self._same_work_keys(final_url, key_title, publisher):
                     if key not in keys:
                         keys.append(key)
             ids = {key for key in keys if key[0] in ("doi", "arxiv")}

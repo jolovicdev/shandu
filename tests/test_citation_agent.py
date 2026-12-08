@@ -189,6 +189,23 @@ def test_ledger_keeps_works_apart_whose_identifiers_differ() -> None:
     assert [entry.evidence_ids for entry in citations] == [["e1", "e3", "e5"], ["e2"], ["e4"]]
 
 
+def test_ledger_merges_every_copy_of_a_biorxiv_preprint() -> None:
+    title = "Neutralizing antibody responses to SARS-CoV-2 in convalescent patients"
+    landing = "https://www.medrxiv.org/content/10.1101/2020.03.30.20047365"
+    evidence = [
+        _record("e1", "https://doi.org/10.1101/2020.03.30.20047365", title),
+        _record("e2", landing + "v2", title),
+        _record("e3", landing + "v2.full", title),
+        _record("e4", landing + "v2.full.pdf", title),
+        _record("e5", landing + "v1.abstract", title),
+        _record("e6", "https://www.biorxiv.org/content/10.1101/2021.01.15.426911v1", title),
+    ]
+
+    citations = asyncio.run(CitationAgent().build_citations("q", evidence))
+
+    assert [entry.evidence_ids for entry in citations] == [["e1", "e2", "e3", "e4", "e5"], ["e6"]]
+
+
 def test_ledger_drops_a_title_suffix_that_names_the_publisher() -> None:
     agent = CitationAgent()
     evidence = [
@@ -253,6 +270,18 @@ def test_ledger_names_an_untitled_document_after_its_file() -> None:
     citations = asyncio.run(agent.build_citations("q", [_record("e1", url, "gov.example")]))
 
     assert citations[0].title == "Informe no confidencial Comite 28A"
+
+
+def test_ledger_keeps_apart_untitled_documents_that_share_a_file_name() -> None:
+    # The scraper titles a page that has no title with its address.
+    first = "https://www.acme-energy.com/investors/2022/annual-report.pdf"
+    second = "https://www.acme-energy.com/investors/2023/annual-report.pdf"
+    evidence = [_record("e1", first, first), _record("e2", second, second)]
+
+    citations = asyncio.run(CitationAgent().build_citations("q", evidence))
+
+    assert [entry.url for entry in citations] == [first, second]
+    assert [entry.title for entry in citations] == ["Annual report", "Annual report"]
 
 
 def test_ledger_caps_lede_length_titles() -> None:
@@ -359,3 +388,28 @@ def test_citation_agent_math_title_cjk_title_and_arxiv_doi_merge() -> None:
     citations = asyncio.run(agent.build_citations("q", [ev1, ev2]))
     assert len(citations) == 1
     assert citations[0].publisher == "arxiv.org"
+
+
+def test_citation_agent_jp_second_level_suffix_and_arxiv_host_boundary() -> None:
+    agent = CitationAgent()
+    nhk = _record(
+        "e1",
+        "https://www3.nhk.or.jp/news/html/20260101/k1001.html",
+        "Major Grid Modernization Announced for Northern Japan - NHK World",
+    )
+    real_arxiv = _record(
+        "e2",
+        "https://arxiv.org/abs/2501.01234",
+        "Original Paper Title",
+    )
+    lookalike = _record(
+        "e3",
+        "https://notarxiv.org/abs/2501.01234",
+        "Unrelated Page on Lookalike Domain",
+    )
+
+    citations = asyncio.run(agent.build_citations("q", [nhk, real_arxiv, lookalike]))
+
+    assert citations[0].title == "Major Grid Modernization Announced for Northern Japan"
+    assert len(citations) == 3
+

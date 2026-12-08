@@ -323,6 +323,19 @@ def test_strip_provenance_column_drops_source_column(
         assert text not in result
 
 
+def test_strip_provenance_keeps_a_list_item_table_indented() -> None:
+    markdown = (
+        "- Results:\n\n"
+        "  | Model | Score | Source |\n"
+        "  | --- | --- | --- |\n"
+        "  | A | 90 | [1] |"
+    )
+
+    result = ReportService()._strip_provenance_columns(markdown)
+
+    assert result == "- Results:\n\n  | Model | Score |\n  | --- | --- |\n  | A [1] | 90 |"
+
+
 def test_strip_provenance_leaves_malformed_and_clean_tables() -> None:
     service = ReportService()
     malformed = "| A | Source |\n|---|---|\n| only one cell |"
@@ -364,6 +377,31 @@ def test_report_service_strips_source_column_end_to_end() -> None:
     assert "| A [1] | 10 |" in rendered
 
 
+def test_source_column_of_data_survives_and_link_column_is_dropped() -> None:
+    energy = (
+        "| Source | Share of generation |\n"
+        "| --- | --- |\n"
+        "| Wind | 33% [1] |\n"
+        "| Lignite | 17% [1] |"
+    )
+    links = (
+        "| Model | Score | Sources |\n"
+        "| --- | --- | --- |\n"
+        "| A | 95 | [Epoch](https://epoch.ai/a) |"
+    )
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=f"# Report\n\n{energy}\n\n{links}\n",
+    )
+
+    rendered = ReportService().render(ResearchRequest(query="q"), draft, _single_citation())
+
+    assert energy in rendered
+    assert "| Model | Score |\n| --- | --- |\n| A | 95 |" in rendered
+
+
 def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> None:
     service = ReportService()
     request = ResearchRequest(query="Compare X vs Y")
@@ -396,6 +434,44 @@ def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> Non
 
     assert "Strong claim [1][2]." in rendered
     assert "Weak claim [15, 16, 17]." in rendered
+
+
+def test_range_markers_expand_when_live_and_stay_literal_otherwise() -> None:
+    citations = [
+        CitationEntry(
+            citation_id=number,
+            evidence_ids=[f"e{number}"],
+            url=f"https://example.com/{number}",
+            title=f"Source {number}",
+            publisher="example.com",
+            accessed_at="2026-02-21",
+        )
+        for number in range(1, 6)
+    ]
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=(
+            "# Report\n\n"
+            "One outlier disagrees [5]. Most studies agree [2-4]. "
+            "Two more concur [1–2]. Scores run [0–1], and [4-9] names no source."
+        ),
+    )
+
+    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+
+    assert rendered.markdown.splitlines()[2] == (
+        "One outlier disagrees [1]. Most studies agree [2][3][4]. "
+        "Two more concur [5][2]. Scores run [0–1], and [4-9] names no source."
+    )
+    assert [entry.url for entry in rendered.citations] == [
+        "https://example.com/5",
+        "https://example.com/2",
+        "https://example.com/3",
+        "https://example.com/4",
+        "https://example.com/1",
+    ]
 
 
 def test_report_service_strips_horizontal_rules_but_keeps_setext() -> None:
@@ -460,6 +536,40 @@ def test_marker_passes_leave_fenced_code_byte_for_byte(code) -> None:
 
     assert code in rendered
     assert "Claim [1]." in rendered
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "1. Configure the cache:\n\n    ```python\n    cache = layers[0]\n    sizes = [1]\n    ```",
+        "- Nested:\n\n      ~~~\n      cache = layers[0]\n      sizes = [1]\n      ~~~",
+        "> ```python\n> cache = layers[0]\n> sizes = [1]\n> ```",
+    ],
+)
+def test_marker_passes_leave_fences_in_lists_and_quotes_byte_for_byte(code) -> None:
+    citations = [
+        CitationEntry(
+            citation_id=number,
+            evidence_ids=[f"e{number}"],
+            url=f"https://example.com/{number}",
+            title=f"Source {number}",
+            publisher="example.com",
+            accessed_at="2026-02-21",
+        )
+        for number in (1, 2)
+    ]
+    draft = FinalReportDraft(
+        title="Report",
+        executive_summary="Summary",
+        sections=[],
+        markdown=f"# Report\n\nClaim [2].\n\n{code}\n",
+    )
+
+    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+
+    assert code in rendered.markdown
+    assert "Claim [1]." in rendered.markdown
+    assert [entry.url for entry in rendered.citations] == ["https://example.com/2"]
 
 
 def test_marker_passes_leave_inline_code_and_intervals_untouched() -> None:
@@ -638,3 +748,61 @@ def test_report_service_fenced_table_grouped_provenance_bare_sources_and_reindex
     assert "Important paragraph kept [2]." in rendered.markdown
     assert "https://example.com/a%20%281%29" in rendered.markdown
     assert '"Alpha Title"' in rendered.markdown
+
+
+def test_report_strips_out_of_range_references_and_keeps_spacing_and_newlines() -> None:
+    service = ReportService()
+    md = (
+        "# Report\n\n"
+        "First claim [99][1].\n\n"
+        "[1]\n\n"
+        "[1]\n\n"
+        "| Expr | Score | Sources |\n"
+        "|---|---|---|\n"
+        "| a \\| b | 10 | [1] |\n\n"
+        "## References\n\n"
+        "- **[99]** Hallucinated source\n"
+    )
+    rendered = service.render_result(
+        ResearchRequest(query="q"),
+        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
+        _single_citation(),
+    )
+    assert "First claim [1]." in rendered.markdown
+    assert "[1]\n\n[1]" in rendered.markdown
+    assert "| a \\| b [1] | 10 |" in rendered.markdown
+    assert "Hallucinated source" not in rendered.markdown
+
+
+def test_table_en_dash_range_and_quoted_fence_inside_code_fence() -> None:
+    citations = [
+        CitationEntry(
+            citation_id=n,
+            evidence_ids=[f"e{n}"],
+            url=f"https://example.com/{n}",
+            title=f"Source {n}",
+            publisher="example.com",
+            accessed_at="2026-11-27",
+        )
+        for n in range(1, 5)
+    ]
+    md = (
+        "# Report\n\n"
+        "| Model | Score | Source |\n"
+        "|---|---|---|\n"
+        "| A | 95 | [2\u20134] |\n\n"
+        "```markdown\n"
+        "> ```\n"
+        "> arr[99]\n"
+        "> ```\n"
+        "```\n"
+    )
+    rendered = ReportService().render_result(
+        ResearchRequest(query="q"),
+        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
+        citations,
+    )
+    assert "| Source |" not in rendered.markdown
+    assert "| A [1][2][3] | 95 |" in rendered.markdown
+    assert "> arr[99]" in rendered.markdown
+

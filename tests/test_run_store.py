@@ -371,3 +371,63 @@ def test_run_store_recovers_from_truncated_utf8_and_non_dict_json(tmp_path) -> N
     (store.run_dir("run2") / "status.json").write_text("[]", encoding="utf-8")
     (store.root / ".hidden").mkdir()
     assert {r.run_id for r in store.list_runs()} == {"run1", "run2"}
+
+
+class _StoppingLead(_Lead):
+    """Plans one iteration and says the research ends there."""
+
+    async def create_iteration_plan(self, request, iteration, *args, **kwargs):
+        plan = await super().create_iteration_plan(request, iteration, *args, **kwargs)
+        return plan.model_copy(update={"continue_loop": False})
+
+
+def test_resume_after_the_loop_decided_to_stop_does_not_research_further(tmp_path) -> None:
+    # Found by model checking the run lifecycle: the decision to end the loop
+    # was held only in memory between save_iteration and mark_research_done,
+    # so a run interrupted there resumed into an iteration it had ruled out.
+    store = RunStore(tmp_path)
+    seen: dict[str, str] = {}
+    request = ResearchRequest(query="q", max_iterations=3, parallelism=1, depth_policy="fixed")
+
+    async def on_event(event) -> None:
+        if event.stage == "bootstrap":
+            seen["run_id"] = event.metrics["run_id"]
+        if event.message == "Iteration 1 synthesized":
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            _orchestrator(store, _StoppingLead(), _Subagent("old")).run(
+                request, progress_callback=on_event
+            )
+        )
+    lead = _Lead()
+
+    result = asyncio.run(_orchestrator(store, lead, _NoSearch()).resume(seen["run_id"]))
+
+    assert lead.planned == []
+    assert lead.report_summaries == ["summary 0"]
+    assert result.run_stats["iterations"] == 1
+    assert store.load(seen["run_id"]).status["status"] == "completed"
+
+
+
+class _NoModelCalls(_Lead):
+    async def build_final_report(self, *args, **kwargs):
+        raise AssertionError("resuming a completed run must not write a new report")
+
+
+def test_resuming_a_completed_run_returns_it_without_model_calls(tmp_path) -> None:
+    store = RunStore(tmp_path)
+    request = ResearchRequest(query="q", max_iterations=1, parallelism=1)
+    finished = asyncio.run(_orchestrator(store, _Lead(), _Subagent("a")).run(request))
+    report = store.report_path(finished.run_id).read_text(encoding="utf-8")
+
+    resumed = asyncio.run(
+        _orchestrator(store, _NoModelCalls(), _NoSearch()).resume(finished.run_id)
+    )
+
+    assert resumed.run_id == finished.run_id
+    assert resumed.report_markdown == report
+    assert store.report_path(finished.run_id).read_text(encoding="utf-8") == report
+    assert store.load(finished.run_id).status["status"] == "completed"

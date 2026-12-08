@@ -156,6 +156,30 @@ def test_site_operators_limit_a_query_to_the_indexes_that_can_serve_them(
     assert {name for name, url in _INDEX_URLS.items() if url in service.seen_urls} == searched
 
 
+@pytest.mark.parametrize(
+    ("query", "searched", "terms"),
+    [
+        ("q -site:pinterest.com", {"arxiv", "openalex", "pubmed"}, "q"),
+        ("q -site:nih.gov site:arxiv.org", {"arxiv", "openalex"}, "q"),
+        ("q site:nih.gov,", {"openalex", "pubmed"}, "q"),
+        ("q site:arxiv.org.", {"arxiv", "openalex"}, "q"),
+        ("q (site:nature.com OR site:arxiv.org)", {"arxiv", "openalex"}, "q"),
+        ("q site:.", {"arxiv", "openalex", "pubmed"}, "q"),
+    ],
+)
+def test_excluded_sites_and_trailing_punctuation_never_route_a_query(
+    query, searched, terms
+) -> None:
+    service = _service()
+
+    asyncio.run(service.search(query, 8))
+
+    assert {name for name, url in _INDEX_URLS.items() if url in service.seen_urls} == searched
+    if terms is not None:
+        openalex = service.seen_urls.index(scholarly._OPENALEX_URL)
+        assert service.seen_params[openalex]["search"] == terms
+
+
 def test_a_scoped_query_fails_only_when_every_index_that_ran_fails() -> None:
     only_openalex = _service(failing={"openalex"})
     assert asyncio.run(only_openalex.search("q site:nature.com", 8)) == []
@@ -306,4 +330,16 @@ def test_scholarly_http_error_redacts_api_key_query_params(monkeypatch) -> None:
         assert "super-secret-openalex-key" not in str(exc_info.value)
         assert "403" in str(exc_info.value)
 
+    asyncio.run(run())
+
+
+def test_provider_throttle_serves_one_event_loop_after_another() -> None:
+    # An engine awaited under asyncio.run twice drives its services from two
+    # loops; the spacing between provider calls must hold in the second one.
+    throttle = scholarly._Throttle(0.01)
+
+    async def run() -> None:
+        await asyncio.gather(throttle.wait(), throttle.wait(), throttle.wait())
+
+    asyncio.run(run())
     asyncio.run(run())

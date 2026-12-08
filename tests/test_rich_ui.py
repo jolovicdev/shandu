@@ -192,6 +192,48 @@ def test_progress_title_names_the_next_iteration_while_it_is_planned() -> None:
     assert "ITERATION 2 OF 2" in console.export_text()
 
 
+def test_progress_card_keeps_researching_when_the_adaptive_loop_overrules_the_lead() -> None:
+    console = Console(record=True, width=100)
+    ui = ShanduUI(console=console)
+    snapshot = ui.new_snapshot(ResearchRequest(query="q", max_iterations=3), model="m")
+    snapshot.apply(RunEvent(stage="plan", message="Iteration 1 plan ready", iteration=0, metrics={"tasks": 2}))
+    # The lead would stop, but the adaptive loop goes by sub-question coverage.
+    snapshot.apply(
+        RunEvent(
+            stage="synthesize",
+            message="Iteration 1 synthesized",
+            iteration=0,
+            metrics={"continue_loop": False, "depth_policy": "adaptive"},
+            payload={"stop_reason": "Coverage looks sufficient"},
+        )
+    )
+
+    console.print(ui.progress(snapshot))
+    text = console.export_text()
+
+    assert snapshot.phase == "plan"
+    assert "ITERATION 2 OF 3" in text
+    assert "WRITING THE REPORT" not in text
+
+
+def test_progress_card_moves_to_the_report_when_the_lead_stops_a_fixed_loop() -> None:
+    ui = ShanduUI(console=Console(record=True, width=100))
+    snapshot = ui.new_snapshot(
+        ResearchRequest(query="q", max_iterations=3, depth_policy="fixed"), model="m"
+    )
+    snapshot.apply(
+        RunEvent(
+            stage="synthesize",
+            message="Iteration 1 synthesized",
+            iteration=0,
+            metrics={"continue_loop": False, "depth_policy": "fixed"},
+            payload={"stop_reason": "Enough evidence"},
+        )
+    )
+
+    assert snapshot.phase == "cite"
+
+
 def test_progress_card_lists_a_later_iteration_whose_tasks_reuse_earlier_ids() -> None:
     console = Console(record=True, width=100)
     ui = ShanduUI(console=console)

@@ -55,8 +55,6 @@ def test_arxiv_abstract_url_fetches_the_pdf() -> None:
         fetched.append((url, request_url))
         return _FetchResult(
             ScrapedPage(requested_url=url, url=request_url, title="t", text="t", domain="d"),
-            status=200,
-            fetch_error=None,
             retryable=False,
         )
 
@@ -186,7 +184,10 @@ def test_proxy_ssrf_blocks_mixed_public_and_private_dns(monkeypatch) -> None:
     from shandu.services.scrape.service import _ip_is_public, _proxy_target_blocked
 
     class MixedResolver:
-        async def resolve(self, host: str, port: int):
+        async def resolve(self, host: str, port: int, family: int = 0):
+            import socket
+
+            assert family == socket.AF_UNSPEC
             del host, port
             return [{"host": "93.184.216.34"}, {"host": "127.0.0.1"}]
 
@@ -216,3 +217,106 @@ def test_scrape_service_handles_malformed_url_in_scrape_many() -> None:
     pages, missed = asyncio.run(service.scrape_many(["http://[invalid"]))
     assert pages == [] and missed == 0
     asyncio.run(service.aclose())
+
+
+def test_one_scrape_service_serves_one_event_loop_after_another() -> None:
+    # An engine awaited under asyncio.run twice drives its services from two
+    # loops; the concurrency limits must hold in the second one too.
+    service = ScrapeService()
+    body = " ".join(["informative content sentence"] * 60)
+
+    class FakeResponse:
+        status = 200
+        headers = {"content-type": "text/html"}
+        charset = "utf-8"
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __aenter__(self):
+            await asyncio.sleep(0.01)
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def read(self) -> bytes:
+            return f"<html><head><title>T</title></head><body><p>{body}</p></body></html>".encode()
+
+    class FakeSession:
+        closed = False
+
+        def get(self, url, **kwargs):
+            return FakeResponse(url)
+
+    async def batch(tag: str) -> list[str | None]:
+        # More distinct hosts than the global limit, so its slots run out.
+        urls = [f"https://site-{tag}-{index}.example/" for index in range(30)]
+        pages = await asyncio.gather(*(service.scrape(url, session=FakeSession()) for url in urls))
+        return [page.fetch_error for page in pages]
+
+    assert asyncio.run(batch("a")) == [None] * 30
+    assert asyncio.run(batch("b")) == [None] * 30
+
+
+def test_domain_scheduler_serves_one_event_loop_after_another() -> None:
+    from shandu.services.scrape.scheduler import _DomainScheduler
+
+    sched = _DomainScheduler(max_concurrent_per_domain=1, base_delay=0.0)
+
+    async def fetch() -> None:
+        await sched.acquire("example.com")
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            await sched.release("example.com")
+
+    async def run() -> None:
+        await asyncio.gather(fetch(), fetch(), fetch())
+
+    asyncio.run(run())
+    asyncio.run(run())
+
+
+def test_retry_after_non_finite_bad_ports_empty_batch_and_loop_switch_session_close() -> None:
+    from shandu.services.scrape.service import _parse_retry_after, canonicalize_url
+
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("NaN") is None
+    assert _parse_retry_after("inf") is None
+    assert _parse_retry_after("5") == 5.0
+
+    assert canonicalize_url("https://example.com:abc/path") == ""
+    assert canonicalize_url("https://example.com:99999/path") == ""
+    assert canonicalize_url("https://example.com:443/path") == "https://example.com:443/path"
+
+    service = ScrapeService()
+    created: list[object] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def fake_get_session() -> object:
+        s = FakeSession()
+        created.append(s)
+        return s
+
+    service._get_session = fake_get_session  # type: ignore[assignment]
+
+    # Empty scrape_many batch does not allocate a session.
+    assert asyncio.run(service.scrape_many([])) == ([], 0)
+    assert created == []
+
+    # Switching event loops closes the previous session.
+    s1 = asyncio.run(service._shared_session())
+    assert s1.closed is False
+    s2 = asyncio.run(service._shared_session())
+    assert s1.closed is True
+    assert s2 is not s1 and s2.closed is False
+    asyncio.run(service.aclose())
+    assert s2.closed is True
+

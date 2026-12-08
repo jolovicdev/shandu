@@ -13,10 +13,10 @@ from pydantic import BaseModel
 from ..contracts import CitationEntry, CitationVerdict, EvidenceRecord
 from ..interfaces import RuntimeExecutionLike
 from ..prompts import auditor_instructions, auditor_job
-from ..runtime.calls import ProviderRejectedError, structured_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, structured_call
 from ..runtime.costing import add_usage, collect_llm_usage
 from ..runtime.roles import role_model
-from .search_subagent import _report_reason
+from ..services.report import FENCE_LINE
 
 logger = logging.getLogger(__name__)
 
@@ -37,33 +37,26 @@ _ABBREVIATION = re.compile(
     re.IGNORECASE,
 )
 _CODE_SPAN = re.compile(r"(`+).+?\1")
-_FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _LIST_OR_QUOTE_PREFIX = re.compile(r"^\s*(?:[-*+>]|(?:\d+[.)]))\s+$")
 
 
 def _mask_code_and_links(line: str) -> str:
     """Replace inline code spans and markdown links (with balanced parens) with NULs."""
-    spans: list[tuple[int, int]] = [
-        (match.start(), match.end()) for match in _CODE_SPAN.finditer(line)
-    ]
-    for match in re.finditer(r"\[[^\[\]\n]*\]\(", line):
+    chars = list(line)
+    for match in _CODE_SPAN.finditer(line):
+        chars[match.start() : match.end()] = ["\x00"] * (match.end() - match.start())
+    code_masked = "".join(chars)
+    for match in re.finditer(r"\[[^\[\]\n]*\]\(", code_masked):
         depth = 1
         index = match.end()
-        while index < len(line) and depth > 0:
-            if line[index] == "(":
+        while index < len(code_masked) and depth > 0:
+            if code_masked[index] == "(":
                 depth += 1
-            elif line[index] == ")":
+            elif code_masked[index] == ")":
                 depth -= 1
             index += 1
         if depth == 0:
-            spans.append((match.start(), index))
-    if not spans:
-        return line
-    spans.sort()
-    chars = list(line)
-    for start, end in spans:
-        for index in range(start, end):
-            chars[index] = "\x00"
+            chars[match.start() : index] = ["\x00"] * (index - match.start())
     return "".join(chars)
 
 
@@ -118,19 +111,32 @@ def _cited_units(markdown: str) -> list[_Unit]:
     units: list[_Unit] = []
     fence_char = ""
     fence_len = 0
+    fence_quotes = 0
     for line_index, line in enumerate(markdown.split("\n")):
         stripped = line.strip()
-        fence_match = _FENCE_OPEN.match(line)
+        fence_match = FENCE_LINE.match(line)
         if fence_match:
-            marker, info = fence_match.group(1), fence_match.group(2)
+            prefix, marker, info = (
+                fence_match.group(1),
+                fence_match.group(2),
+                fence_match.group(3),
+            )
+            quote_depth = prefix.count(">")
             if fence_char:
-                if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                if (
+                    quote_depth == fence_quotes
+                    and marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and not info.strip()
+                ):
                     fence_char = ""
                     fence_len = 0
+                    fence_quotes = 0
                 continue
             if not (marker[0] == "`" and "`" in info):
                 fence_char = marker[0]
                 fence_len = len(marker)
+                fence_quotes = quote_depth
                 continue
         if fence_char or not stripped or stripped.startswith("#"):
             continue
@@ -145,11 +151,19 @@ def _cited_units(markdown: str) -> list[_Unit]:
                 if _ABBREVIATION.search(before):
                     continue
                 # If the next sentence starts with a masked code/link span,
-                # confirm the unmasked span starts with an identifier/word
-                # rather than punctuation.
-                next_char = line[match.end()] if match.end() < len(line) else ""
-                if masked[match.end()] == "\x00" and next_char not in ("`", "["):
-                    continue
+                # confirm the inner text starts with an identifier/word rather
+                # than punctuation.
+                if match.end() < len(line) and masked[match.end()] == "\x00":
+                    inner = match.end()
+                    if line[inner] == "`":
+                        while inner < len(line) and line[inner] == "`":
+                            inner += 1
+                    elif line[inner] == "[":
+                        inner += 1
+                    while inner < len(line) and line[inner] == " ":
+                        inner += 1
+                    if inner >= len(line) or not line[inner].isalnum():
+                        continue
                 spans.append((cursor, match.end(1)))
                 cursor = match.end()
             spans.append((cursor, len(line)))
@@ -265,14 +279,20 @@ class CitationAuditor:
                     )
                 except ProviderRejectedError:
                     raise
+                except TimeoutError:
+                    logger.warning("Citation audit batch timed out")
+                    failures.append("citation audit batch timed out")
+                    return {}
                 except Exception as exc:
                     logger.warning("Citation audit batch failed", exc_info=True)
-                    failures.append(f"{type(exc).__name__}: {exc}"[:300])
+                    detail = str(exc).strip()
+                    reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                    failures.append(reason[:300])
                     return {}
             calls += 1
             usage = add_usage(usage, collect_llm_usage(report))
             if report.status != "completed" or not isinstance(report.data, _AuditPayload):
-                reason = _report_reason(report)
+                reason = report_failure_reason(report)
                 logger.warning("Citation audit batch did not complete: %s", reason)
                 failures.append(reason)
                 return {}
@@ -282,17 +302,29 @@ class CitationAuditor:
                 if item.unit_id in batch_ids
             }
 
-        batches = batched(units, _UNITS_PER_BATCH)
+        tasks = [
+            asyncio.create_task(judge(batch)) for batch in batched(units, _UNITS_PER_BATCH)
+        ]
         judged: dict[int, dict[int, _Verdict]] = {}
-        for result in await asyncio.gather(*(judge(batch) for batch in batches)):
-            judged.update(result)
+        try:
+            for result in await asyncio.gather(*tasks):
+                judged.update(result)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
         lines = body.split("\n")
         verdicts: list[CitationVerdict] = []
         # Right to left, so earlier offsets on a line stay valid.
         for unit in sorted(units, key=lambda item: (item.line, item.start), reverse=True):
             unit_verdicts = judged.get(unit.unit_id, {})
-            sentence = " ".join(_MARKER.sub("", unit.text).split())
+            clean_text = unit.text
+            for start, end, _ in reversed(unit.markers):
+                clean_text = clean_text[:start] + clean_text[end:]
+            sentence = " ".join(clean_text.split())
             text = unit.text
             unit_list: list[CitationVerdict] = []
             for citation_id in unit.citation_ids:
@@ -306,11 +338,12 @@ class CitationAuditor:
             for start, end, citation_id in reversed(unit.markers):
                 if unit_verdicts.get(citation_id) == "unsupported":
                     # Take the space before the marker along with it, unless a
-                    # surviving marker follows or it separates a list/quote prefix.
+                    # surviving marker follows or it separates a list/quote prefix
+                    # or starts the unit.
                     after_prefix = bool(
                         unit.start == 0 and _LIST_OR_QUOTE_PREFIX.match(text[:start])
                     )
-                    if after_prefix:
+                    if after_prefix or start == 0:
                         if end < len(text) and text[end] == " ":
                             end += 1
                     elif (

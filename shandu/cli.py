@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import sys
 import threading
 from collections.abc import Callable, Coroutine
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -20,30 +22,45 @@ from rich.markup import escape
 from rich.text import Text
 
 from . import __version__
-from .config import api_key_env_to_keep, config, infer_api_key_env_name
+from .config import (
+    _is_placeholder_api_key,
+    api_key_env_to_keep,
+    config,
+    infer_api_key_env_name,
+)
 from .contracts import DEPTH_PRESETS, ReportLength, ResearchDepth, ResearchRequest, ResearchRunResult, RunEvent
 from .engine import ShanduEngine
 from .interfaces import DepthPolicy, DetailLevel
 from .runtime import AsyncRunner, get_async_runner, reset_bootstrap
 from .runtime.calls import ProviderRejectedError
-from .services.run_store import RunNotFoundError
+from .services.run_store import RunNotFoundError, RunSummary
 from .ui import ShanduUI, intro
 
 ui = ShanduUI()
 console = ui.console
 err_console = Console(theme=ui.theme, stderr=True)
 
-_DETAIL_LEVELS: tuple[DetailLevel, ...] = ("concise", "standard", "high")
 _REPORT_LENGTHS: tuple[ReportLength, ...] = ("auto", "concise", "standard", "high")
 _DEPTH_POLICIES: tuple[DepthPolicy, ...] = ("adaptive", "fixed")
 
 
-def _resolve_detail_level(value: str | None, fallback: DetailLevel) -> DetailLevel:
-    if value is None:
+def _safe_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool) or value is None:
         return fallback
-    if value in _DETAIL_LEVELS:
-        return cast(DetailLevel, value)
-    return fallback
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+
+
+def _safe_float(value: Any, fallback: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if math.isfinite(parsed) else fallback
 
 
 def _resolve_report_length(value: str | None) -> ReportLength:
@@ -71,6 +88,23 @@ def _bound(field: str, name: str) -> Any:
     return None
 
 
+def _clamp_int(value: int, low: int | float | None, high: int | float | None) -> int:
+    if low is not None:
+        value = max(int(low), value)
+    if high is not None:
+        value = min(int(high), value)
+    return value
+
+
+def _configured_writer_model() -> str:
+    models = config.get("api", "models", {})
+    if isinstance(models, dict):
+        raw = models.get("writer")
+        if isinstance(raw, str):
+            return raw.strip()
+    return ""
+
+
 def _count_range(field: str) -> click.IntRange:
     return click.IntRange(_bound(field, "ge"), _bound(field, "le"))
 
@@ -95,14 +129,14 @@ class _Day(click.ParamType):
             self.fail("Use YYYY-MM-DD, like 2025-01-31.", param, ctx)
 
 
-_COMMAND_ORDER = (
-    "run", "aisearch", "resume", "report", "list", "show", "inspect", "gui", "info", "configure", "clean",
-)
 # How the home screen groups the commands, with the argument each one takes.
 _HOME_SECTIONS = (
     ("Research", ('run "question"', 'aisearch "question"', "resume RUN_ID", "report RUN_ID")),
     ("Runs", ("list", "show RUN_ID", "inspect RUN_ID")),
     ("Setup", ("gui", "info", "configure", "clean")),
+)
+_COMMAND_ORDER = tuple(
+    usage.split()[0] for _, usages in _HOME_SECTIONS for usage in usages
 )
 _EXAMPLE = 'shandu run "What caused the 2024 CrowdStrike outage?"'
 
@@ -141,7 +175,7 @@ def cli(ctx: click.Context) -> None:
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, signal.default_int_handler)
     legacy = Path.cwd() / ".blackgeorge"
-    storage = Path(str(config.get("runtime", "storage_dir")))
+    storage = Path(str(config.get("runtime", "storage_dir"))).expanduser().resolve()
     if legacy.is_dir() and legacy.resolve() != storage:
         err_console.print(
             ui.warning(
@@ -175,10 +209,7 @@ def _working(target: Console, message: str) -> AbstractContextManager[object]:
 
 
 def _key_is_set() -> bool:
-    api_key_env = config.get_api_key_env_name()
-    return bool(api_key_env and os.getenv(api_key_env)) or bool(
-        str(config.get("api", "api_key", "")).strip()
-    )
+    return config.has_api_key()
 
 
 def _missing_key_notice() -> Text | None:
@@ -228,6 +259,7 @@ def info() -> None:
 def configure() -> None:
     """Choose the model, save its API key, and set run defaults."""
     previous_model = str(config.get("api", "model"))
+    previous_env = config.get_api_key_env_name(previous_model)
     model = click.prompt("Default model", default=previous_model).strip() or previous_model
     inferred_env_name = infer_api_key_env_name(model)
     saved_env_name = api_key_env_to_keep(
@@ -236,11 +268,15 @@ def configure() -> None:
     api_key_env = click.prompt(
         "API key env var name", default=saved_env_name or inferred_env_name
     ).strip()
+    resolved_env = api_key_env or inferred_env_name
+    same_provider_env = resolved_env == previous_env
     existing_key = str(config.get("api", "api_key", "")).strip()
-    key_in_env = bool(api_key_env and os.getenv(api_key_env))
-    if api_key_env and (existing_key or key_in_env):
+    usable_saved = bool(existing_key and not _is_placeholder_api_key(existing_key))
+    env_value = os.getenv(resolved_env, "").strip() if resolved_env else ""
+    key_in_env = bool(env_value and not _is_placeholder_api_key(env_value))
+    if resolved_env and (key_in_env or (usable_saved and same_provider_env)):
         console.print(
-            f"[muted]{escape(api_key_env)} already available (env or saved config). "
+            f"[muted]{escape(resolved_env)} already available (env or saved config). "
             "Leave value empty to keep current key.[/]"
         )
     api_key = click.prompt(
@@ -249,31 +285,46 @@ def configure() -> None:
         show_default=False,
         hide_input=True,
     ).strip()
+    temp_default = max(
+        0.0, min(2.0, _safe_float(config.get("api", "temperature", 0.2), 0.2))
+    )
     temperature = click.prompt(
         "Temperature",
-        default=float(config.get("api", "temperature", 0.2)),
+        default=temp_default,
         type=click.FloatRange(0.0, 2.0),
     )
     max_tokens = click.prompt(
         "Max tokens",
-        default=int(config.get("api", "max_tokens", 32768)),
+        default=max(1, _safe_int(config.get("api", "max_tokens", 32768), 32768)),
         type=click.IntRange(min=1),
     )
+    iter_range = _count_range("max_iterations")
     max_iterations = click.prompt(
         "Default max iterations",
-        default=int(config.get("orchestration", "max_iterations", 2)),
-        type=_count_range("max_iterations"),
+        default=_clamp_int(
+            _safe_int(config.get("orchestration", "max_iterations", 2), 2),
+            iter_range.min,
+            iter_range.max,
+        ),
+        type=iter_range,
     )
+    par_range = _count_range("parallelism")
     parallelism = click.prompt(
         "Default subagents",
-        default=int(config.get("orchestration", "parallelism", 3)),
-        type=_count_range("parallelism"),
+        default=_clamp_int(
+            _safe_int(config.get("orchestration", "parallelism", 3), 3),
+            par_range.min,
+            par_range.max,
+        ),
+        type=par_range,
     )
 
     config.set("api", "model", model)
     config.set("api", "api_key_env", api_key_env)
     if api_key:
         config.set("api", "api_key", api_key)
+    elif not same_provider_env:
+        config.set("api", "api_key", "")
     config.set("api", "temperature", temperature)
     config.set("api", "max_tokens", max_tokens)
     config.set("orchestration", "max_iterations", max_iterations)
@@ -323,7 +374,9 @@ def gui_command(host: str, port: int, share: bool, auth: str | None, browser: bo
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from None
     except Exception as exc:
-        if isinstance(exc, OSError) and "empty port" in str(exc):
+        if isinstance(exc, OSError) and (
+            exc.errno == errno.EADDRINUSE or "empty port" in str(exc)
+        ):
             next_port = port + 1 if port < 65535 else port - 1
             raise click.ClickException(
                 f"Port {port} is in use. Shandu may already be running at http://{display_host}:{port}. "
@@ -336,7 +389,7 @@ def _parse_gui_auth(value: str | None) -> tuple[str, str] | None:
     if value is None:
         return None
     user, separator, password = value.partition(":")
-    if not separator or not user or not password:
+    if not separator or not user.strip() or not password.strip():
         raise click.ClickException("--auth must be user:pass.")
     return user, password
 
@@ -472,7 +525,7 @@ def run_command(
             return flag
         if key in preset:
             return preset[key]
-        return int(config.get("orchestration", key, fallback))
+        return _safe_int(config.get("orchestration", key, fallback), fallback)
 
     try:
         request = ResearchRequest(
@@ -502,45 +555,41 @@ def run_command(
         raise click.ClickException(f"Invalid research options: {problems}") from exc
 
     _play_intro(diag, json_output)
-    engine = ShanduEngine.from_config()
-    diag.print(
-        ui.header(
-            request.query,
-            [
-                str(config.get("api", "model")),
-                _count(request.max_iterations, "iteration"),
-                _count(request.parallelism, "subagent"),
-                f"{request.researcher} researcher",
-                _length_label(request.detail_level),
-            ],
+    with closing(ShanduEngine.from_config()) as engine:
+        diag.print(
+            ui.header(
+                request.query,
+                [
+                    str(config.get("api", "model")),
+                    _count(request.max_iterations, "iteration"),
+                    _count(request.parallelism, "subagent"),
+                    f"{request.researcher} researcher",
+                    _length_label(request.detail_level),
+                ],
+            )
         )
-    )
-    if clarify:
-        try:
-            clarifications = _ask_clarifications(engine, question)
-        except (KeyboardInterrupt, click.Abort):
-            engine.close()
-            diag.print("Run cancelled.")
-            raise SystemExit(130) from None
-        except ProviderRejectedError as exc:
-            engine.close()
-            raise click.ClickException(f"{exc}\n{_rejection_fix(exc)}") from None
-        except Exception as exc:
-            engine.close()
-            if verbose:
-                raise
-            raise click.ClickException(
-                f"Clarifying questions failed: {' '.join(str(exc).split()) or type(exc).__name__}"
-            ) from None
-        request = request.model_copy(update={"clarifications": clarifications})
-    result = _run_to_completion(
-        engine,
-        request,
-        lambda on_event: engine.run(request, progress_callback=on_event),
-        diag,
-        verbose,
-    )
-    _deliver(engine, result, output, json_output, diag)
+        if clarify:
+            try:
+                clarifications = _ask_clarifications(engine, question)
+            except (KeyboardInterrupt, click.Abort):
+                diag.print("Run cancelled.")
+                raise SystemExit(130) from None
+            except ProviderRejectedError as exc:
+                raise click.ClickException(f"{exc}\n{_rejection_fix(exc)}") from None
+            except Exception as exc:
+                if verbose:
+                    raise
+                raise click.ClickException(
+                    f"Clarifying questions failed: {' '.join(str(exc).split()) or type(exc).__name__}"
+                ) from None
+            request = request.model_copy(update={"clarifications": clarifications})
+        result = _run_to_completion(
+            request,
+            lambda on_event: engine.run(request, progress_callback=on_event),
+            diag,
+            verbose,
+        )
+        _deliver(engine, result, output, json_output, diag)
 
 
 def _ask_clarifications(engine: ShanduEngine, query: str) -> list[str]:
@@ -559,15 +608,17 @@ def _ask_clarifications(engine: ShanduEngine, query: str) -> list[str]:
 
 
 def _run_to_completion(
-    engine: ShanduEngine,
     request: ResearchRequest,
     start: Callable[[Callable[[RunEvent], None]], Coroutine[Any, Any, ResearchRunResult]],
     diag: Console,
     verbose: bool = False,
     again: str = "resume",
     phase: str = "brief",
+    again_flags: str = "",
+    writer_model: str | None = None,
+    first_round: int = 0,
 ) -> ResearchRunResult:
-    snapshot = ui.new_snapshot(request, str(config.get("api", "model")), phase)
+    snapshot = ui.new_snapshot(request, str(config.get("api", "model")), phase, first_round)
 
     def on_event(event: RunEvent) -> None:
         snapshot.apply(event)
@@ -583,14 +634,14 @@ def _run_to_completion(
     except KeyboardInterrupt:
         if future is not None:
             AsyncRunner.cancel_and_wait(future)
-        _print_cancelled(diag, snapshot.run_id, again)
+        _print_cancelled(diag, snapshot.run_id, again, again_flags)
         raise SystemExit(130) from None
     except RunNotFoundError as exc:
         raise click.ClickException(f"Run {exc} not found.") from None
     except ProviderRejectedError as exc:
-        steps = [str(exc), _rejection_fix(exc)]
+        steps = [str(exc), _rejection_fix(exc, writer_model)]
         if snapshot.run_id != "pending":
-            steps.append(_resume_hint(snapshot.run_id, again))
+            steps.append(_resume_hint(snapshot.run_id, again, again_flags))
         raise click.ClickException("\n".join(steps)) from None
     except Exception as exc:
         # The run is stored as failed with its cause; --verbose keeps the
@@ -599,23 +650,34 @@ def _run_to_completion(
             raise
         steps = [f"Run failed: {' '.join(str(exc).split()) or type(exc).__name__}"]
         if snapshot.run_id != "pending":
-            steps.append(_resume_hint(snapshot.run_id, again))
+            steps.append(_resume_hint(snapshot.run_id, again, again_flags))
         raise click.ClickException("\n".join(steps)) from None
-    finally:
-        engine.close()
 
     if verbose:
         diag.print(ui.recap(snapshot))
     return result
 
 
-def _emit_json(payload: str) -> None:
+def _emit_json(data: Any) -> None:
     # Emit plain JSON directly so FORCE_COLOR=1 or a PTY never injects ANSI
     # escape codes into stdout. A legacy encoding escapes non-ASCII characters
     # instead of printing "?".
     encoding = (getattr(sys.stdout, "encoding", None) or console.encoding or "").lower()
     ensure_ascii = not encoding.startswith("utf")
-    click.echo(json.dumps(json.loads(payload), indent=2, ensure_ascii=ensure_ascii))
+    click.echo(json.dumps(data, indent=2, ensure_ascii=ensure_ascii))
+
+
+def _write_output(path: Path, text: str, stored: Path | None = None) -> None:
+    # The run is paid for by now, so a path that cannot be written gets a
+    # plain error and the place the report is kept, not a traceback.
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        message = f"Could not write {path}: {exc.strerror or exc}."
+        if stored is not None and stored.is_file():
+            message += f" The report is saved in {stored}."
+        raise click.ClickException(message) from None
 
 
 def _deliver(
@@ -630,15 +692,15 @@ def _deliver(
     if output:
         diag.print(ui.result_summary(result))
         path = Path(output)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if json_output:
-            path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        else:
-            path.write_text(result.report_markdown, encoding="utf-8")
+        _write_output(
+            path,
+            result.model_dump_json(indent=2) if json_output else result.report_markdown,
+            engine.report_path(result.run_id),
+        )
         diag.print(ui.success(f"Output saved to {path}"), soft_wrap=True)
     elif json_output:
         diag.print(ui.result_summary(result))
-        _emit_json(result.model_dump_json(indent=2))
+        _emit_json(result.model_dump(mode="json"))
     else:
         diag.print(ui.document("Final Report", result.report_markdown))
         diag.print(ui.result_summary(result))
@@ -649,7 +711,7 @@ def _deliver(
             diag.print(ui.success(f"Report saved to {report_path}"), soft_wrap=True)
 
 
-def _resolve_run_id(engine: ShanduEngine, run_id: str) -> str:
+def _resolve_run(engine: ShanduEngine, run_id: str) -> tuple[str, RunSummary | None]:
     """The run named by its full id or by the first characters `shandu list` shows.
 
     An id that matches no run comes back unchanged: `inspect` also looks up
@@ -658,56 +720,79 @@ def _resolve_run_id(engine: ShanduEngine, run_id: str) -> str:
     """
     run_id = run_id.strip()
     if not run_id:
-        engine.close()
         raise click.UsageError("Give a run id. `shandu list` shows them.")
-    matches = [run.run_id for run in engine.list_runs() if run.run_id.startswith(run_id)]
-    if len(matches) > 1 and run_id not in matches:
-        engine.close()
+    matches = [run for run in engine.list_runs() if run.run_id.startswith(run_id)]
+    exact = next((run for run in matches if run.run_id == run_id), None)
+    if exact is not None:
+        return exact.run_id, exact
+    if len(matches) > 1:
+        ids = [run.run_id for run in matches]
         prefix_len = max(8, len(run_id) + 2)
-        sample = matches[:5]
+        sample = ids[:5]
         while prefix_len < max(len(m) for m in sample) and len(
             {m[:prefix_len] for m in sample}
         ) < len(sample):
             prefix_len += 2
         shown = ", ".join(match[:prefix_len] for match in sample)
-        more = f" and {len(matches) - 5} more" if len(matches) > 5 else ""
+        more = f" and {len(ids) - 5} more" if len(ids) > 5 else ""
         raise click.ClickException(
-            f"Run id {run_id} matches {len(matches)} runs: {shown}{more}. Type more characters."
+            f"Run id {run_id} matches {len(ids)} runs: {shown}{more}. Type more characters."
         )
-    return matches[0] if len(matches) == 1 else run_id
+    if len(matches) == 1:
+        return matches[0].run_id, matches[0]
+    return run_id, None
 
 
 def _no_such_run(run_id: str) -> click.ClickException:
     return click.ClickException(f"No run starts with {run_id}. See `shandu list`.")
 
 
-def _resume_hint(run_id: str, again: str = "resume") -> str:
-    return f"Continue with: shandu {again} {run_id[:8]}"
+def _resume_hint(run_id: str, again: str = "resume", flags: str = "") -> str:
+    return f"Continue with: shandu {again} {run_id[:8]}" + (f" {flags}" if flags else "")
 
 
-def _rejection_fix(exc: ProviderRejectedError) -> str:
+def _rejection_fix(exc: ProviderRejectedError, writer_model: str | None = None) -> str:
     if exc.kind == "key":
         variable = config.get_api_key_env_name() or "the provider's key variable"
+        # A writer model from --model or SHANDU_MODEL_WRITER bills its own
+        # provider, whose key the saved settings may not hold.
+        effective_writer = writer_model or _configured_writer_model()
+        writer_variable = (
+            config.get_api_key_env_name(effective_writer) if effective_writer else ""
+        )
+        if writer_variable and writer_variable != variable:
+            return (
+                f"Set the key for {effective_writer} in {writer_variable}. The other calls use "
+                f"{variable}, which `shandu configure` sets; `shandu info` shows what is in use."
+            )
         return f"Set the key with `shandu configure` or in {variable}; `shandu info` shows what is in use."
     if exc.kind == "model":
+        if writer_model:
+            # `shandu info` shows the configured model, not the one just typed.
+            return (
+                f"Check the writer model {writer_model} given with --model, or the model "
+                "`shandu info` shows, which the other calls use."
+            )
         return "Check the model name with `shandu info`; `shandu configure` or SHANDU_MODEL changes it."
     return "Add credit with the model provider."
 
 
-def _print_cancelled(diag: Console, run_id: str, again: str = "resume") -> None:
+def _print_cancelled(
+    diag: Console, run_id: str, again: str = "resume", flags: str = ""
+) -> None:
     # "pending" is a snapshot that has seen no event, so no run exists to resume.
     if run_id == "pending":
         diag.print("Run cancelled.")
         return
     diag.print(f"Run cancelled. Progress is saved as run {run_id[:8]}.")
-    diag.print(_resume_hint(run_id, again))
+    # The flags can hold a path, which is not Rich markup.
+    diag.print(escape(_resume_hint(run_id, again, flags)))
 
 
-def _load_request(engine: ShanduEngine, run_id: str) -> ResearchRequest:
+def _load_run(engine: ShanduEngine, run_id: str) -> ResearchRunResult:
     try:
-        return engine.load_run(run_id).request
+        return engine.load_run(run_id)
     except RunNotFoundError:
-        engine.close()
         raise _no_such_run(run_id) from None
 
 
@@ -730,22 +815,25 @@ def resume_command(
 ) -> None:
     """Continue a stopped run after its last completed iteration."""
     diag = err_console if (json_output and not output) else console
-    engine = ShanduEngine.from_config()
-    run_id = _resolve_run_id(engine, run_id)
-    request = _load_request(engine, run_id)
-    _play_intro(diag, json_output)
-    diag.print(
-        ui.header(request.query, [f"resuming {run_id[:8]}", str(config.get("api", "model"))])
-    )
-    result = _run_to_completion(
-        engine,
-        request,
-        lambda on_event: engine.resume(run_id, progress_callback=on_event),
-        diag,
-        verbose,
-        phase="plan",
-    )
-    _deliver(engine, result, output, json_output, diag)
+    with closing(ShanduEngine.from_config()) as engine:
+        run_id, _ = _resolve_run(engine, run_id)
+        stored = _load_run(engine, run_id)
+        request = stored.request
+        _play_intro(diag, json_output)
+        diag.print(
+            ui.header(request.query, [f"resuming {run_id[:8]}", str(config.get("api", "model"))])
+        )
+        result = _run_to_completion(
+            request,
+            lambda on_event: engine.resume(run_id, progress_callback=on_event),
+            diag,
+            verbose,
+            phase="brief" if stored.brief is None and not stored.iteration_summaries else "plan",
+            # The card counts from the iteration after the last stored one;
+            # a run with every iteration done shows its last.
+            first_round=min(len(stored.iteration_summaries), request.max_iterations - 1),
+        )
+        _deliver(engine, result, output, json_output, diag)
 
 
 @cli.command("report", short_help="Rewrite a stored run's report without searching.")
@@ -774,35 +862,46 @@ def report_command(
     json_output: bool,
 ) -> None:
     """Rewrite a run's report from its stored evidence, without new searches."""
+    model = (model or "").strip() or None
     diag = err_console if (json_output and not output) else console
-    engine = ShanduEngine.from_config(writer_model=model)
-    run_id = _resolve_run_id(engine, run_id)
-    request = _load_request(engine, run_id)
-    overrides: dict[str, Any] = {}
-    if detail_level is not None:
-        overrides["detail_level"] = detail_level
-    if no_audit:
-        overrides["audit"] = False
-    _play_intro(diag, json_output)
-    diag.print(
-        ui.header(
-            request.query,
-            [
-                f"rewriting report {run_id[:8]}",
-                model or str(config.get("api", "model")),
-                _length_label(detail_level or request.detail_level),
-            ],
+    with closing(ShanduEngine.from_config(writer_model=model)) as engine:
+        run_id, _ = _resolve_run(engine, run_id)
+        request = _load_run(engine, run_id).request
+        overrides: dict[str, Any] = {}
+        if detail_level is not None:
+            overrides["detail_level"] = detail_level
+        if no_audit:
+            overrides["audit"] = False
+        # Trying again repeats the rewrite as asked, so the hint keeps its flags.
+        flags = [
+            *(("--model", model) if model else ()),
+            *(("--detail-level", detail_level) if detail_level else ()),
+            *(("--no-audit",) if no_audit else ()),
+            *(("--output", output) if output else ()),
+            *(("--json-output",) if json_output else ()),
+        ]
+        _play_intro(diag, json_output)
+        display_model = model or _configured_writer_model() or str(config.get("api", "model"))
+        diag.print(
+            ui.header(
+                request.query,
+                [
+                    f"rewriting report {run_id[:8]}",
+                    display_model,
+                    _length_label(detail_level or request.detail_level),
+                ],
+            )
         )
-    )
-    result = _run_to_completion(
-        engine,
-        request.model_copy(update=overrides),
-        lambda on_event: engine.rewrite_report(run_id, overrides, progress_callback=on_event),
-        diag,
-        again="report",
-        phase="cite",
-    )
-    _deliver(engine, result, output, json_output, diag)
+        result = _run_to_completion(
+            request.model_copy(update=overrides),
+            lambda on_event: engine.rewrite_report(run_id, overrides, progress_callback=on_event),
+            diag,
+            again="report",
+            phase="cite",
+            again_flags=shlex.join(flags),
+            writer_model=model,
+        )
+        _deliver(engine, result, output, json_output, diag)
 
 
 @cli.command("list")
@@ -815,11 +914,8 @@ def report_command(
 )
 def list_command(limit: int) -> None:
     """List stored research runs, newest first."""
-    engine = ShanduEngine.from_config()
-    try:
+    with closing(ShanduEngine.from_config()) as engine:
         runs = engine.list_runs()[:limit]
-    finally:
-        engine.close()
     if not runs:
         console.print(ui.warning("No runs stored yet."))
         return
@@ -830,15 +926,13 @@ def list_command(limit: int) -> None:
 @click.argument("run_id")
 def show_command(run_id: str) -> None:
     """Print a stored run's summary and report."""
-    engine = ShanduEngine.from_config()
-    run_id = _resolve_run_id(engine, run_id)
-    try:
-        result = engine.load_run(run_id)
-        status = next((run.status for run in engine.list_runs() if run.run_id == run_id), "unknown")
-    except RunNotFoundError:
-        raise _no_such_run(run_id) from None
-    finally:
-        engine.close()
+    with closing(ShanduEngine.from_config()) as engine:
+        run_id, summary = _resolve_run(engine, run_id)
+        try:
+            result = engine.load_run(run_id)
+        except RunNotFoundError:
+            raise _no_such_run(run_id) from None
+        status = summary.status if summary is not None else "unknown"
     if result.report_markdown:
         console.print(ui.document("Final Report", result.report_markdown))
         console.print(ui.result_summary(result))
@@ -901,39 +995,35 @@ def ai_search_command(
             [str(config.get("api", "model")), "quick answer", _count(max_pages, "page")],
         )
     )
-    engine = ShanduEngine.from_config()
-    try:
-        with _working(diag, f"Searching, reading {_count(max_pages, 'page')}, and writing the answer"):
-            result = engine.ai_search_sync(
-                query=question,
-                max_results=max_results,
-                max_pages=max_pages,
-                detail_level=_resolve_detail_level(detail_level, "standard"),
-            )
-    except KeyboardInterrupt:
-        diag.print("Run cancelled.")
-        raise SystemExit(130) from None
-    except ProviderRejectedError as exc:
-        raise click.ClickException(f"{exc}\n{_rejection_fix(exc)}") from None
-    except Exception as exc:
-        raise click.ClickException(
-            f"Search failed: {' '.join(str(exc).split()) or type(exc).__name__}"
-        ) from None
-    finally:
-        engine.close()
+    with closing(ShanduEngine.from_config()) as engine:
+        try:
+            with _working(diag, f"Searching, reading {_count(max_pages, 'page')}, and writing the answer"):
+                result = engine.ai_search_sync(
+                    query=question,
+                    max_results=max_results,
+                    max_pages=max_pages,
+                    detail_level=cast(DetailLevel, detail_level),
+                )
+        except KeyboardInterrupt:
+            diag.print("Run cancelled.")
+            raise SystemExit(130) from None
+        except ProviderRejectedError as exc:
+            raise click.ClickException(f"{exc}\n{_rejection_fix(exc)}") from None
+        except Exception as exc:
+            raise click.ClickException(
+                f"Search failed: {' '.join(str(exc).split()) or type(exc).__name__}"
+            ) from None
 
     if output:
         path = Path(output)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if json_output:
-            path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        else:
-            path.write_text(result.answer_markdown, encoding="utf-8")
+        _write_output(
+            path, result.model_dump_json(indent=2) if json_output else result.answer_markdown
+        )
         diag.print(ui.success(f"Output saved to {path}"), soft_wrap=True)
         return
 
     if json_output:
-        _emit_json(result.model_dump_json(indent=2))
+        _emit_json(result.model_dump(mode="json"))
         return
 
     diag.print(ui.document("Answer", result.answer_markdown))
@@ -944,12 +1034,9 @@ def ai_search_command(
 @click.argument("run_id")
 def inspect(run_id: str) -> None:
     """Show a stored run's status, timestamps, event count, and stats."""
-    engine = ShanduEngine.from_config()
-    run_id = _resolve_run_id(engine, run_id)
-    try:
+    with closing(ShanduEngine.from_config()) as engine:
+        run_id, _ = _resolve_run(engine, run_id)
         payload = engine.inspect_run(run_id)
-    finally:
-        engine.close()
     if not payload.get("exists"):
         raise _no_such_run(run_id)
     console.print(ui.inspect_summary(payload))
@@ -972,6 +1059,14 @@ def clean(force: bool, include_runs: bool) -> None:
     refusal = _refuse_clean_target(runtime_dir)
     if refusal is not None:
         raise click.ClickException(refusal)
+    # Storage set to ~/.shandu holds the saved settings and API key beside
+    # the caches; cleaning must never take them.
+    config_file = config._path.expanduser().resolve()
+    if include_runs and config_file.is_relative_to(runtime_dir):
+        raise click.ClickException(
+            f"Refusing to delete {runtime_dir}: it holds the saved settings in {config_file}. "
+            "Run shandu clean without --all to remove the caches only."
+        )
 
     runs_dir = runtime_dir / "runs"
     run_count = sum(1 for entry in runs_dir.iterdir() if entry.is_dir()) if runs_dir.is_dir() else 0
@@ -987,9 +1082,9 @@ def clean(force: bool, include_runs: bool) -> None:
         shutil.rmtree(runtime_dir)
     else:
         for entry in runtime_dir.iterdir():
-            if entry == runs_dir:
+            if entry == runs_dir or config_file.is_relative_to(entry):
                 continue
-            if entry.is_dir():
+            if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
             else:
                 entry.unlink()

@@ -836,3 +836,132 @@ def test_extraction_uses_constant_worker_name_across_tasks() -> None:
     asyncio.run(run_all())
 
     assert names == ["SubagentExtractor", "SubagentExtractor"]
+
+
+def test_extraction_semaphore_works_across_event_loops_and_cancels_on_rejection() -> None:
+    import json
+
+    import pytest
+
+    from shandu.agents.search_subagent import _SelectionPayload
+    from shandu.runtime.calls import ProviderRejectedError
+
+    class LoopDesk:
+        async def arun(self, worker, job):
+            del worker, job
+            await asyncio.sleep(0.01)
+            return SimpleNamespace(
+                status="completed",
+                data=_ExtractionPayload(
+                    snippet="s",
+                    extracted_text="t" * 60,
+                    confidence=0.5,
+                    source_class="unknown",
+                    authorship="anonymous",
+                    is_promotional=False,
+                    self_published=False,
+                    summarizes_inaccessible_source=False,
+                    claims=[],
+                ),
+            )
+
+    subagent = SearchSubagent(
+        runtime=_ModelRuntime(LoopDesk()),
+        search_service=_DisjointSearch(),
+        scrape_service=EmptyScrapeService(),
+    )
+    task = SubagentTask(task_id="t", focus="f", search_queries=["q"], expected_output="o")
+
+    async def contended() -> None:
+        await asyncio.gather(
+            *(subagent._extract(task, f"https://x.example/{i}", "T", "text") for i in range(10))
+        )
+
+    asyncio.run(contended())
+    asyncio.run(contended())
+
+    # Ranking passes published_at and today to the selector.
+    seen_payloads: list[dict] = []
+
+    class CapturingSelectorDesk:
+        async def arun(self, worker, job):
+            del worker
+            seen_payloads.append(json.loads(job.input.split("Input JSON:\n", 1)[1]))
+            return SimpleNamespace(status="completed", data=_SelectionPayload(ranked_ids=[0]))
+
+    class DatedSearch:
+        async def search(self, query: str, max_results: int):
+            del max_results
+            return [
+                SearchHit(
+                    query=query,
+                    url=f"https://example.com/{i}",
+                    title=f"T{i}",
+                    snippet="s",
+                    published_at=f"2026-01-0{i + 1}",
+                )
+                for i in range(3)
+            ]
+
+    rank_subagent = SearchSubagent(
+        runtime=_ModelRuntime(CapturingSelectorDesk()),
+        search_service=DatedSearch(),
+        scrape_service=EmptyScrapeService(),
+    )
+    asyncio.run(
+        rank_subagent.execute_task(
+            "run:1",
+            task,
+            ResearchRequest(query="q", max_pages_per_task=1, max_results_per_query=3),
+        )
+    )
+    assert "today" in seen_payloads[0]
+    assert [c["published_at"] for c in seen_payloads[0]["candidates"]] == [
+        "2026-01-01",
+        "2026-01-02",
+        "2026-01-03",
+    ]
+
+    # A ProviderRejectedError in one extraction cancels sibling tasks cleanly.
+    sibling_cancelled = False
+
+    class RejectFirstDesk:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def arun(self, worker, job):
+            nonlocal sibling_cancelled
+            del worker, job
+            self.calls += 1
+            if self.calls == 1:
+                raise ProviderRejectedError("key", "bad key")
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+    class TwoPageScrape:
+        async def scrape_many(self, urls):
+            return [
+                ScrapedPage(
+                    requested_url=u, url=u, title="T", text="body", domain="example.com"
+                )
+                for u in urls
+            ], 0
+
+    reject_subagent = SearchSubagent(
+        runtime=_ModelRuntime(RejectFirstDesk()),
+        search_service=FakeSearchService(),
+        scrape_service=TwoPageScrape(),
+    )
+    with pytest.raises(ProviderRejectedError):
+        asyncio.run(
+            reject_subagent.execute_task(
+                "run:1",
+                task,
+                ResearchRequest(query="q", max_pages_per_task=2, max_results_per_query=2),
+            )
+        )
+    assert sibling_cancelled is True
+

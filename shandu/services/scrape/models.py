@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -32,34 +33,20 @@ class ScrapedPage(BaseModel):
     site_name: str | None = None
 
 
+@dataclass(slots=True)
 class _ExtractionResult:
-    def __init__(
-        self,
-        title: str = "",
-        text: str = "",
-        blocks: list[ContentBlock] | None = None,
-        published_at: str | None = None,
-        site_name: str | None = None,
-    ) -> None:
-        self.title = title
-        self.text = text
-        self.blocks = blocks or []
-        self.published_at = published_at
-        self.site_name = site_name
+    title: str = ""
+    text: str = ""
+    blocks: list[ContentBlock] = field(default_factory=list)
+    published_at: str | None = None
+    site_name: str | None = None
 
 
+@dataclass(slots=True)
 class _FetchResult:
-    def __init__(
-        self,
-        page: ScrapedPage,
-        status: int | None = None,
-        fetch_error: str | None = None,
-        retryable: bool = False,
-    ) -> None:
-        self.page = page
-        self.status = status
-        self.fetch_error = fetch_error
-        self.retryable = retryable
+    page: ScrapedPage
+    retryable: bool = False
+    retry_after: float | None = None
 
 
 class _ParseError(Exception):

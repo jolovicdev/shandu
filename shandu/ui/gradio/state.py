@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -8,7 +9,8 @@ from html import escape
 from typing import Any
 
 from ...contracts import CitationEntry, ResearchRunResult, RunEvent
-from ..formatting import audit_summary
+from ...services.report import FENCE_LINE
+from ..formatting import audit_summary, event_reason, metric_text, rewrite_task_label
 
 _STAGE_WORDS = {
     "bootstrap": "Starting",
@@ -29,24 +31,11 @@ _ACCESS_DATE = re.compile(r"\(accessed (\d{4}-\d{2}-\d{2})\)")
 _MARKER_OR_CODE = re.compile(
     r"(`+).+?\1|\[(?:[^\[\]\n]|\[[^\]]*\])*\]\([^)\n]*\)|\[(\d+)\](?!\()"
 )
-_FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FETCH_ERRORS = {
-    "blocked_403": "blocked (403)",
-    "login_required": "login required",
-    "paywall": "paywalled",
-    "captcha": "behind a captcha",
-    "empty_content": "empty page",
-    "empty_js_shell": "needs JavaScript",
-    "error_page": "error page",
-    "timeout": "timed out",
-    "scrape_failed": "could not load",
-    "pdf_parse_failed": "unreadable PDF",
-    "non_text_content": "not text",
-}
 
 
 def _link_marker(match: re.Match[str]) -> str:
     return f"[[{match[2]}]](#ref-{match[2]})" if match[2] else match[0]
+
 
 # The loop always passes through these five before it completes.
 _STEPS = ("plan", "search", "synthesize", "cite", "write")
@@ -56,21 +45,6 @@ _TASK_STATE_CLASS = {
     "running": "is-running",
     "completed": "is-complete",
     "failed": "is-error",
-    "stopped": "is-stopped",
-}
-
-# Feed lines use the same words as the task board; queries and URLs have
-# their own place in the line, and ids stay in the run data.
-_METRIC_LABELS = {
-    "sub_questions": "sub-questions",
-    "tasks": "subagents",
-    "hits": "results",
-    "candidates": "candidates",
-    "url_count": "pages to read",
-    "scraped": "pages read",
-    "evidence": "evidence",
-    "citations": "citations",
-    "report_words": "words",
 }
 
 
@@ -78,12 +52,6 @@ def _display(value: object) -> str:
     if value is None:
         return ""
     return escape(str(value).strip())
-
-
-def _metric_text(metrics: dict[str, Any]) -> str:
-    return " · ".join(
-        f"{label} {metrics[key]}" for key, label in _METRIC_LABELS.items() if key in metrics
-    )
 
 
 def format_cost(amount: float) -> str:
@@ -101,18 +69,29 @@ def _field(label: str, value: object, extra_class: str = "") -> str:
 def _outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
     fence_char = ""
     fence_len = 0
+    fence_quotes = 0
     for index, line in enumerate(lines):
-        match = _FENCE_OPEN.match(line)
+        # The renderer's notion of a fence, so code it left untouched (also
+        # under a list item or in a block quote) is not linked here either.
+        match = FENCE_LINE.match(line)
         if match:
-            marker, info = match.group(1), match.group(2)
+            prefix, marker, info = match.group(1), match.group(2), match.group(3)
+            quote_depth = prefix.count(">")
             if fence_char:
-                if marker[0] == fence_char and len(marker) >= fence_len and not info.strip():
+                if (
+                    quote_depth == fence_quotes
+                    and marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and not info.strip()
+                ):
                     fence_char = ""
                     fence_len = 0
+                    fence_quotes = 0
                 continue
             if not (marker[0] == "`" and "`" in info):
                 fence_char = marker[0]
                 fence_len = len(marker)
+                fence_quotes = quote_depth
                 continue
         if not fence_char:
             yield index, line
@@ -161,7 +140,7 @@ class GuiRunState:
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     metrics: dict[str, Any] = field(default_factory=dict)
-    entries: list[dict[str, Any]] = field(default_factory=list)
+    entries: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=60))
     task_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
     _active_task_key: dict[str, str] = field(default_factory=dict)
     report_markdown: str = ""
@@ -193,13 +172,7 @@ class GuiRunState:
             event.payload.get("query", "") or event.metrics.get("query", "")
         ).strip()
         url = str(event.payload.get("url", "")).strip()
-        raw_reason = " ".join(
-            str(event.payload.get("error") or event.payload.get("reason") or "").split()
-        )
-        fetch_error = str(event.payload.get("fetch_error") or "").strip()
-        reason = raw_reason or _FETCH_ERRORS.get(fetch_error, fetch_error.replace("_", " "))
-        if len(reason) > 160:
-            reason = reason[:159] + "…"
+        reason = event_reason(event.payload)
 
         task_label = ""
         if task_id:
@@ -208,40 +181,42 @@ class GuiRunState:
             )
             task_label = str(task["Label"])
             task["Last Update"] = now
+            trace_type = str(event.metrics.get("trace_type", "")).strip()
             if event.message == f"Task {task_id} started":
                 task["Status"] = "running"
-            elif event.message == f"Task {task_id} completed":
+            elif (
+                event.message == f"Task {task_id} completed"
+                or "tasks_completed" in event.metrics
+            ):
                 task["Status"] = "completed"
-            if event.stage == "error" and not event.metrics.get("trace_type"):
+            if event.stage == "error" and not trace_type:
                 task["Status"] = "failed"
             if event.payload.get("focus") and not task["Focus"]:
                 task["Focus"] = str(event.payload["focus"])
             if "evidence" in event.metrics:
                 task["Evidence"] = str(event.metrics["evidence"])
-            if str(event.metrics.get("trace_type", "")).strip():
+            if trace_type:
                 if query:
                     task["Last Query"] = query
                 if "hits" in event.metrics:
                     task["Hits"] = str(event.metrics["hits"])
                 if "scraped" in event.metrics:
                     task["Scraped"] = str(
-                        int(task["Scraped"] or 0) + int(event.metrics["scraped"])
+                        int(task["Scraped"] or 0) + int(event.metrics["scraped"] or 0)
                     )
 
         self.entries.append(
             {
                 "time": now,
-                "stage": event.stage,
                 "task": task_id,
                 "label": task_label,
                 "message": event.message,
-                "metrics": _metric_text(event.metrics),
+                "metrics": metric_text(event.metrics, citations_label="citations"),
                 "reason": reason,
                 "query": query,
                 "url": url,
             }
         )
-        self.entries = self.entries[-300:]
 
     def apply_result(self, result: ResearchRunResult) -> None:
         self.run_id = result.run_id
@@ -369,7 +344,7 @@ class GuiRunState:
         if not self.entries:
             return ""
         items = []
-        for entry in reversed(self.entries[-60:]):
+        for entry in reversed(self.entries):
             meta = [
                 text
                 for text in (
@@ -470,7 +445,6 @@ class GuiRunState:
         return self.task_rows.setdefault(
             key,
             {
-                "Task": task_id,
                 "Iteration": self.iteration,
                 "Label": f"Subagent {len(self.task_rows) + 1}",
                 "Status": default_status,
@@ -485,16 +459,13 @@ class GuiRunState:
 
     def _readable(self, message: str, task_id: str, label: str = "") -> str:
         """Engine messages carry raw task ids; the board labels them by arrival."""
-        if not task_id or task_id not in message:
-            return message
         resolved = label
-        if not resolved:
+        if not resolved and task_id:
             key = self._active_task_key.get(task_id, task_id)
             task = self.task_rows.get(key)
-            if not task:
-                return message
-            resolved = str(task["Label"])
-        return message.replace(f"Task {task_id}", resolved).replace(task_id, resolved)
+            if task:
+                resolved = str(task["Label"])
+        return rewrite_task_label(message, task_id, resolved)
 
     def _scraped_pages(self) -> int:
         return sum(

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
@@ -30,11 +29,59 @@ from ..interfaces import (
     SearchSubagentLike,
 )
 from ..runtime.calls import ProviderRejectedError
+from ..runtime.costing import _is_number
 from ..services.findings import build_findings, coverage_matrix
 from ..services.run_store import CompletedIteration, RunStore, StoredRun
 
 
 logger = logging.getLogger(__name__)
+
+_TRACE_SPECS: dict[
+    str, tuple[Literal["search", "error"], str, str, tuple[str, ...]]
+] = {
+    "query_started": ("search", "searching query", "Searching query", ("max_results",)),
+    "query_completed": ("search", "query completed", "Query completed", ("hits",)),
+    "urls_ranked": ("search", "ranked sources", "Ranked sources", ("candidates",)),
+    "scrape_started": ("search", "scraping pages", "Scraping pages", ("url_count",)),
+    "scrape_completed": (
+        "search",
+        "scrape completed",
+        "Scrape completed",
+        ("scraped", "missed"),
+    ),
+    "extract_completed": (
+        "search",
+        "extracted page",
+        "Extracted page",
+        ("confidence",),
+    ),
+    "extract_started": ("search", "extracting page", "Extracting page", ()),
+    "fallback_evidence": (
+        "search",
+        "fallback evidence added",
+        "Fallback evidence added",
+        ("confidence",),
+    ),
+    "extraction_fallback": (
+        "search",
+        "extraction fell back to deterministic",
+        "Extraction fell back",
+        ("url",),
+    ),
+    "researcher_failed": (
+        "error",
+        "researcher stopped without a memo",
+        "Researcher stopped without a memo",
+        (),
+    ),
+    "task_memo": (
+        "search",
+        "researcher finished",
+        "Researcher finished",
+        ("searches", "reads"),
+    ),
+    "search_failed": ("error", "search failed", "Search failed", ("query",)),
+}
 
 
 def _empty_llm_totals() -> dict[str, Any]:
@@ -99,7 +146,9 @@ class _RunState:
         for item in stored.iterations:
             state.summaries.append(item.synthesis)
             state.record_plan(item.plan)
-        state.research_done = bool(stored.status.get("research_done"))
+        state.research_done = bool(stored.status.get("research_done")) or bool(
+            stored.iterations and stored.iterations[-1].ends_research
+        )
         if stored.iterations:
             state.next_iteration = stored.iterations[-1].index + 1
             counters = stored.iterations[-1].counters
@@ -163,16 +212,39 @@ class LeadOrchestrator:
         progress_callback: ProgressCallback | None = None,
     ) -> ResearchRunResult:
         stored = self._store.load(run_id)
+        if (
+            stored.status.get("status") == "completed"
+            and self._store.report_path(run_id).is_file()
+        ):
+            # Nothing is left to continue. Writing the report again would
+            # spend model calls and replace it; `rewrite_report` does that
+            # when it is asked for.
+            result = self._store.load_result(run_id)
+            await self._emit(
+                progress_callback,
+                RunEvent(
+                    stage="complete",
+                    message="Run already completed",
+                    metrics=result.run_stats,
+                    payload={"run_id": run_id},
+                ),
+            )
+            return result
         state = _RunState.from_stored(stored, include_partial=False)
         # The interrupted iteration runs again from its plan, so the pages it
         # read before the interruption must not survive into later loads.
         self._store.drop_evidence_from(run_id, state.next_iteration)
+        start_message = (
+            "Resuming run at report stage"
+            if state.research_done or state.next_iteration >= stored.request.max_iterations
+            else f"Resuming run at iteration {state.next_iteration + 1}"
+        )
         return await self._execute(
             run_id,
             stored.request,
             state,
             progress_callback,
-            f"Resuming run at iteration {state.next_iteration + 1}",
+            start_message,
         )
 
     async def rewrite_report(
@@ -182,9 +254,19 @@ class LeadOrchestrator:
         progress_callback: ProgressCallback | None = None,
     ) -> ResearchRunResult:
         """Write the report again from stored evidence, with request fields
-        such as ``detail_level``, ``writer``, or ``audit`` overridden."""
+        such as ``detail_level`` or ``audit`` overridden."""
         stored = self._store.load(run_id)
-        request = stored.request.model_copy(update=overrides or {})
+        if overrides:
+            unknown = set(overrides) - set(ResearchRequest.model_fields)
+            if unknown:
+                raise ValueError(
+                    f"Unknown rewrite_report override(s): {', '.join(sorted(unknown))}"
+                )
+            request = ResearchRequest.model_validate(
+                {**stored.request.model_dump(), **overrides}
+            )
+        else:
+            request = stored.request
         state = _RunState.from_stored(stored, include_partial=True)
         state.research_done = True
         return await self._execute(
@@ -237,26 +319,15 @@ class LeadOrchestrator:
                 llm_totals = state.llm_totals
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     value = usage.get(key, 0)
-                    if (
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        and math.isfinite(value)
-                        and value >= 0
-                    ):
+                    if _is_number(value):
                         llm_totals[key] += value
                 cost = usage.get("cost_usd", 0)
-                if (
-                    isinstance(cost, (int, float))
-                    and not isinstance(cost, bool)
-                    and math.isfinite(cost)
-                    and cost >= 0
-                ):
+                if _is_number(cost):
                     llm_totals["cost_usd"] += cost
                 calls = usage.get("llm_calls", 1)
-                if isinstance(calls, int) and not isinstance(calls, bool) and calls > 0:
-                    llm_totals["llm_calls"] += calls
-                else:
+                if not (isinstance(calls, int) and not isinstance(calls, bool) and calls > 0):
                     calls = 1
+                llm_totals["llm_calls"] += calls
                 cost_hits = usage.get("cost_events", calls if "cost_usd" in usage else 0)
                 if (
                     isinstance(cost_hits, int)
@@ -500,15 +571,18 @@ class LeadOrchestrator:
                             if finished_task.cancelled():
                                 continue
                             exc = finished_task.exception()
-                            if exc is not None and (
-                                isinstance(exc, ProviderRejectedError)
-                                or not isinstance(exc, Exception)
+                            if (
+                                fatal_error is None
+                                and exc is not None
+                                and (
+                                    isinstance(exc, ProviderRejectedError)
+                                    or not isinstance(exc, Exception)
+                                )
                             ):
                                 fatal_error = exc
-                                for sibling in pending:
-                                    sibling.cancel()
-                                break
                         if fatal_error is not None:
+                            for sibling in pending:
+                                sibling.cancel()
                             break
                 finally:
                     if pending:
@@ -523,11 +597,10 @@ class LeadOrchestrator:
                 task_errors = 0
                 for finished_task in running_tasks:
                     if finished_task.cancelled():
-                        raise asyncio.CancelledError()
+                        task_errors += 1
+                        continue
                     exc = finished_task.exception()
                     if exc is not None:
-                        if isinstance(exc, ProviderRejectedError) or not isinstance(exc, Exception):
-                            raise exc
                         task_errors += 1
                     else:
                         iteration_evidence.extend(finished_task.result())
@@ -576,6 +649,13 @@ class LeadOrchestrator:
                         }
                     )
                 state.summaries.append(synthesis)
+                if not plan.continue_loop or not iteration_evidence:
+                    ends_research = True
+                elif request.depth_policy == "adaptive":
+                    previous = state.summaries[-2] if len(state.summaries) > 1 else None
+                    ends_research = not self._adaptive_should_continue(synthesis, previous)
+                else:
+                    ends_research = not synthesis.continue_loop
                 self._store.save_iteration(
                     run_id,
                     CompletedIteration(
@@ -583,6 +663,7 @@ class LeadOrchestrator:
                         plan=plan,
                         synthesis=synthesis,
                         counters=state.counters(),
+                        ends_research=ends_research,
                     ),
                 )
                 synthesis_metrics = with_model_call_count(
@@ -605,16 +686,7 @@ class LeadOrchestrator:
                     ),
                 )
 
-                if not plan.continue_loop:
-                    break
-                if not iteration_evidence:
-                    break
-
-                if request.depth_policy == "adaptive":
-                    previous = state.summaries[-2] if len(state.summaries) > 1 else None
-                    if not self._adaptive_should_continue(synthesis, previous):
-                        break
-                elif not synthesis.continue_loop:
+                if ends_research:
                     break
             if not rewrite:
                 self._store.mark_research_done(run_id)
@@ -717,16 +789,12 @@ class LeadOrchestrator:
                 run_stats["llm_tokens"] = llm_totals["total_tokens"]
             if llm_totals["cost_events"] > 0:
                 run_stats["usd_spent"] = round(llm_totals["cost_usd"], 6)
-            model_calls = run_stats.get("agent_model_calls")
-            if (
-                isinstance(model_calls, int)
-                and model_calls > 0
-                and llm_totals["llm_calls"] > 0
-            ):
-                if llm_totals["llm_calls"] < model_calls:
-                    run_stats["cost_coverage"] = "partial"
-                else:
-                    run_stats["cost_coverage"] = "full"
+            if state.agent_model_calls > 0 and llm_totals["llm_calls"] > 0:
+                run_stats["cost_coverage"] = (
+                    "partial"
+                    if llm_totals["llm_calls"] < state.agent_model_calls
+                    else "full"
+                )
             run_stats.update(self._quality_summary(state.evidence))
             findings = build_findings(state.evidence)
             run_stats["findings"] = len(findings)
@@ -859,90 +927,22 @@ class LeadOrchestrator:
     ) -> RunEvent:
         task_id = str(payload.get("task_id", ""))
         metrics: dict[str, Any] = {"trace_type": trace_type}
-        message = f"Task {task_id} update" if task_id else "Subagent update"
-        stage: Literal["search", "error"] = "search"
-
-        if trace_type == "query_started":
-            query = str(payload.get("query", "")).strip()
-            message = (
-                f"Task {task_id} searching query" if task_id else "Searching query"
-            )
-            if query:
-                metrics["query"] = query
-            if "max_results" in payload:
-                metrics["max_results"] = payload["max_results"]
-        elif trace_type == "query_completed":
-            query = str(payload.get("query", "")).strip()
-            message = (
-                f"Task {task_id} query completed" if task_id else "Query completed"
-            )
-            if query:
-                metrics["query"] = query
-            if "hits" in payload:
-                metrics["hits"] = payload["hits"]
-        elif trace_type == "urls_ranked":
-            message = f"Task {task_id} ranked sources" if task_id else "Ranked sources"
-            if "candidates" in payload:
-                metrics["candidates"] = payload["candidates"]
-        elif trace_type == "scrape_started":
-            message = f"Task {task_id} scraping pages" if task_id else "Scraping pages"
-            if "url_count" in payload:
-                metrics["url_count"] = payload["url_count"]
-        elif trace_type == "scrape_completed":
-            message = (
-                f"Task {task_id} scrape completed" if task_id else "Scrape completed"
-            )
-            if "scraped" in payload:
-                metrics["scraped"] = payload["scraped"]
-            if "missed" in payload:
-                metrics["missed"] = payload["missed"]
-        elif trace_type == "extract_completed":
-            message = f"Task {task_id} extracted page" if task_id else "Extracted page"
-            if "confidence" in payload:
-                metrics["confidence"] = payload["confidence"]
-            if payload.get("credibility") is not None:
-                metrics["credibility"] = payload["credibility"]
-        elif trace_type == "extract_started":
-            message = (
-                f"Task {task_id} extracting page" if task_id else "Extracting page"
-            )
-        elif trace_type == "fallback_evidence":
-            message = (
-                f"Task {task_id} fallback evidence added"
-                if task_id
-                else "Fallback evidence added"
-            )
-            if "confidence" in payload:
-                metrics["confidence"] = payload["confidence"]
-        elif trace_type == "extraction_fallback":
-            message = (
-                f"Task {task_id} extraction fell back to deterministic"
-                if task_id
-                else "Extraction fell back"
-            )
-            if "url" in payload:
-                metrics["url"] = payload["url"]
-        elif trace_type == "researcher_failed":
-            stage = "error"
-            message = (
-                f"Task {task_id} researcher stopped without a memo"
-                if task_id
-                else "Researcher stopped without a memo"
-            )
-        elif trace_type == "task_memo":
-            message = (
-                f"Task {task_id} researcher finished" if task_id else "Researcher finished"
-            )
-            for key in ("searches", "reads"):
+        spec = _TRACE_SPECS.get(trace_type)
+        if spec is None:
+            stage: Literal["search", "error"] = "search"
+            message = f"Task {task_id} update" if task_id else "Subagent update"
+        else:
+            stage, task_label, plain_label, metric_keys = spec
+            message = f"Task {task_id} {task_label}" if task_id else plain_label
+            if trace_type in ("query_started", "query_completed"):
+                query = str(payload.get("query", "")).strip()
+                if query:
+                    metrics["query"] = query
+            for key in metric_keys:
                 if key in payload:
                     metrics[key] = payload[key]
-        elif trace_type == "search_failed":
-            stage = "error"
-            message = (
-                f"Task {task_id} search failed" if task_id else "Search failed"
-            )
-            if "query" in payload:
-                metrics["query"] = payload["query"]
+            if trace_type == "extract_completed" and payload.get("credibility") is not None:
+                metrics["credibility"] = payload["credibility"]
 
         return RunEvent(
             stage=stage,

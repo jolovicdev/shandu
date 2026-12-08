@@ -72,3 +72,56 @@ def test_env_example_has_no_active_placeholders() -> None:
     assert not any("your_provider_api_key_here" in line for line in active)
     tokens = [line for line in active if line.startswith("SHANDU_MAX_TOKENS=")]
     assert tokens == [f"SHANDU_MAX_TOKENS={DEFAULT_CONFIG['api']['max_tokens']}"]
+
+
+def test_env_model_override_does_not_leak_saved_key_to_other_provider(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("SHANDU_API_KEY", raising=False)
+    monkeypatch.delenv("SHANDU_API_KEY_ENV", raising=False)
+    conf_dir = tmp_path / ".shandu"
+    conf_dir.mkdir()
+    (conf_dir / "config.json").write_text(
+        json.dumps({"api": {"model": "deepseek/deepseek-flash", "api_key": "sk-deepseek"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHANDU_MODEL", "openai/gpt-4o")
+
+    cfg = Config()
+
+    assert os.getenv("OPENAI_API_KEY") is None
+    assert cfg.has_api_key() is False
+    cfg.save()
+    saved = json.loads((conf_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved["api"]["api_key"] == "sk-deepseek"
+
+
+def test_apply_provider_api_key_guards_other_model_and_cleans_stale_export(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SHANDU_MODEL", raising=False)
+    monkeypatch.delenv("SHANDU_API_KEY", raising=False)
+
+    cfg = Config()
+    cfg.set("api", "model", "deepseek/deepseek-flash")
+    cfg.set("api", "api_key", "sk-deepseek")
+    cfg.apply_provider_api_key()
+    assert os.getenv("DEEPSEEK_API_KEY") == "sk-deepseek"
+
+    # Applying for a different provider's model must not export the default key there.
+    cfg.apply_provider_api_key("openai/gpt-4o")
+    assert os.getenv("OPENAI_API_KEY") is None
+
+    # Switching providers without a new key unsets the previously exported env var.
+    cfg.set("api", "model", "openai/gpt-4o")
+    cfg.set("api", "api_key", "")
+    cfg.apply_provider_api_key()
+    assert os.getenv("DEEPSEEK_API_KEY") is None

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import logging
 from collections.abc import Sequence
 from datetime import date
-from typing import Any
+from typing import Any, TypeVar
 
 from blackgeorge import Job, Worker
 from pydantic import BaseModel, Field
@@ -34,7 +35,12 @@ from ..prompts import (
     synthesizer_instructions,
     synthesizer_job,
 )
-from ..runtime.calls import ProviderRejectedError, structured_call, writer_call
+from ..runtime.calls import (
+    ProviderRejectedError,
+    report_failure_reason,
+    structured_call,
+    writer_call,
+)
 from ..runtime.costing import add_usage, collect_llm_usage
 from ..runtime.roles import role_model
 
@@ -45,6 +51,18 @@ logger = logging.getLogger(__name__)
 _REPORTER_EVIDENCE_BUDGET = 120_000
 _SYNTHESIS_EVIDENCE_BUDGET = 80_000
 _UNSET: Any = object()
+_T = TypeVar("_T")
+
+
+def _context_value(var: contextvars.ContextVar[Any], initial: _T, last: _T) -> _T:
+    value = var.get()
+    if value is not _UNSET:
+        return value
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return last
+    return initial
 # Floor for one record's extracted text. A record gets an equal share of the
 # budget when that is larger, so a small corpus reaches the reporter whole.
 _MIN_EVIDENCE_TEXT_CHARS = 2200
@@ -56,20 +74,9 @@ _WORDS_PER_SOURCE = 300
 _MIN_REPORT_WORDS = 400
 # A detail level other than "auto" also caps the length.
 _LENGTH_CEILINGS = {"concise": 1200, "standard": 2200, "high": 3600}
-# A reasoning model sometimes drafts the whole report inside its reasoning
-# channel and then stops, so the call completes with empty content. The report
-# is the one call a run cannot do without, so that case is retried.
 _REPORTER_ATTEMPTS = 3
 _MAX_SUB_QUESTIONS = 8
 _MAX_CLARIFYING_QUESTIONS = 3
-
-
-def _failure_reason(report: Any, label: str) -> str:
-    errors = getattr(report, "errors", None) or []
-    detail = "; ".join(str(item) for item in errors if str(item).strip())
-    if detail:
-        return detail[:300]
-    return f"{label} status={getattr(report, 'status', 'unknown')}"
 
 
 # The schemas a model fills carry no defaults: some providers fill only the
@@ -134,18 +141,18 @@ class LeadAgent:
         self._runtime = runtime
         self._writer_model = writer_model
         tag = id(self)
-        self._fallback_count_default = 0
-        self._last_fallback_reason_default: str | None = None
-        self._last_llm_usage_default: dict[str, Any] | None = None
-        self._last_call_count_default = 0
+        self._fallback_count_last = 0
+        self._last_fallback_reason_last: str | None = None
+        self._last_llm_usage_last: dict[str, Any] | None = None
+        self._last_call_count_last = 0
         self._fallback_count_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
             f"lead_fallback_count_{tag}", default=_UNSET
         )
-        self._last_fallback_reason_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
-            f"lead_last_fallback_reason_{tag}", default=_UNSET
+        self._last_fallback_reason_var: contextvars.ContextVar[Any] = (
+            contextvars.ContextVar(f"lead_last_fallback_reason_{tag}", default=_UNSET)
         )
-        self._last_llm_usage_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
-            f"lead_last_llm_usage_{tag}", default=_UNSET
+        self._last_llm_usage_var: contextvars.ContextVar[Any] = (
+            contextvars.ContextVar(f"lead_last_llm_usage_{tag}", default=_UNSET)
         )
         # Writing calls made by the last build_final_report, including calls
         # that reported no usage, which last_llm_usage cannot count.
@@ -155,42 +162,42 @@ class LeadAgent:
 
     @property
     def fallback_count(self) -> int:
-        value = self._fallback_count_var.get()
-        return self._fallback_count_default if value is _UNSET else int(value)
+        return _context_value(self._fallback_count_var, 0, self._fallback_count_last)
 
     @fallback_count.setter
     def fallback_count(self, value: int) -> None:
-        self._fallback_count_default = value
+        self._fallback_count_last = value
         self._fallback_count_var.set(value)
 
     @property
     def last_fallback_reason(self) -> str | None:
-        value = self._last_fallback_reason_var.get()
-        return self._last_fallback_reason_default if value is _UNSET else value
+        return _context_value(
+            self._last_fallback_reason_var, None, self._last_fallback_reason_last
+        )
 
     @last_fallback_reason.setter
     def last_fallback_reason(self, value: str | None) -> None:
-        self._last_fallback_reason_default = value
+        self._last_fallback_reason_last = value
         self._last_fallback_reason_var.set(value)
 
     @property
     def last_llm_usage(self) -> dict[str, Any] | None:
-        value = self._last_llm_usage_var.get()
-        return self._last_llm_usage_default if value is _UNSET else value
+        return _context_value(
+            self._last_llm_usage_var, None, self._last_llm_usage_last
+        )
 
     @last_llm_usage.setter
     def last_llm_usage(self, value: dict[str, Any] | None) -> None:
-        self._last_llm_usage_default = value
+        self._last_llm_usage_last = value
         self._last_llm_usage_var.set(value)
 
     @property
     def last_call_count(self) -> int:
-        value = self._last_call_count_var.get()
-        return self._last_call_count_default if value is _UNSET else int(value)
+        return _context_value(self._last_call_count_var, 0, self._last_call_count_last)
 
     @last_call_count.setter
     def last_call_count(self, value: int) -> None:
-        self._last_call_count_default = value
+        self._last_call_count_last = value
         self._last_call_count_var.set(value)
 
     async def create_brief(self, request: ResearchRequest) -> ResearchBrief:
@@ -231,7 +238,7 @@ class LeadAgent:
                     )
                 reason = "brief writer returned no sub-questions"
             else:
-                reason = _failure_reason(report, "brief writer")
+                reason = report_failure_reason(report, "brief writer")
             logger.warning("Lead brief call did not complete: %s", reason)
         except ProviderRejectedError:
             raise
@@ -259,7 +266,7 @@ class LeadAgent:
             return []
         if report.status != "completed" or not isinstance(report.data, _ClarifierPayload):
             logger.warning(
-                "Clarifier call did not complete: %s", _failure_reason(report, "clarifier")
+                "Clarifier call did not complete: %s", report_failure_reason(report, "clarifier")
             )
             return []
         questions = [item.strip() for item in report.data.questions if item.strip()]
@@ -282,6 +289,7 @@ class LeadAgent:
             "detail_level": request.detail_level,
             "prior_summaries": [summary.model_dump(mode="json") for summary in prior_summaries],
             "memory_context": memory_context,
+            "today": date.today().isoformat(),
         }
         worker = Worker(
             name="LeadPlanner",
@@ -303,9 +311,10 @@ class LeadAgent:
                     iteration=iteration,
                     sub_question_count=len(brief.sub_questions) if brief else 0,
                 )
-                # An empty plan is the planner's stop signal; tasks that all
-                # lack a focus are a malformed plan.
-                if tasks or not report.data.subagent_tasks:
+                # An empty plan is the planner's stop signal only when it also
+                # asked to stop; empty tasks with continue_loop=True or tasks
+                # that all lack a focus are a malformed plan.
+                if tasks or (not report.data.subagent_tasks and not report.data.continue_loop):
                     return IterationPlan(
                         iteration_index=iteration,
                         goals=report.data.goals,
@@ -315,7 +324,7 @@ class LeadAgent:
                     )
                 reason = "planner returned no usable tasks"
             else:
-                reason = _failure_reason(report, "planner")
+                reason = report_failure_reason(report, "planner")
             logger.warning("Lead planner call did not complete: %s", reason)
         except ProviderRejectedError:
             raise
@@ -355,6 +364,7 @@ class LeadAgent:
             "detail_level": request.detail_level,
             "iteration_evidence": compacted_evidence,
             "prior_summaries": [summary.model_dump(mode="json") for summary in prior_summaries],
+            "today": date.today().isoformat(),
         }
         worker = Worker(
             name="LeadSynthesizer",
@@ -391,7 +401,7 @@ class LeadAgent:
                         }
                     ),
                 )
-            reason = _failure_reason(report, "synthesizer")
+            reason = report_failure_reason(report, "synthesizer")
             logger.warning("Lead synthesizer call did not complete: %s", reason)
         except ProviderRejectedError:
             raise
@@ -404,12 +414,17 @@ class LeadAgent:
 
         fallback_summary = "No structured synthesis available; using deterministic fallback."
         continue_loop = iteration + 1 < request.max_iterations and bool(iteration_evidence)
+        stop_reason = (
+            None
+            if continue_loop
+            else ("No evidence collected" if not iteration_evidence else "Iteration budget reached")
+        )
         return IterationSynthesis(
             summary=fallback_summary,
             key_findings=[entry.get("snippet", "") for entry in iteration_evidence[:5]],
             open_questions=[],
             continue_loop=continue_loop,
-            stop_reason=None if continue_loop else "Iteration budget reached",
+            stop_reason=stop_reason,
         )
 
     async def build_final_report(
@@ -507,9 +522,10 @@ class LeadAgent:
                     self.last_llm_usage, collect_llm_usage(report)
                 )
                 if report.status != "completed":
-                    return None, _failure_reason(report, label)
+                    return None, report_failure_reason(report, label)
                 content = getattr(report, "content", None)
                 if not isinstance(content, str) or not content.strip():
+                    reason = f"{label} returned empty content"
                     continue
                 if self._is_report(content):
                     return content.strip(), ""

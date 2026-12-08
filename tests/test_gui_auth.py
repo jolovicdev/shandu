@@ -53,3 +53,9 @@ def test_launch_gui_passes_auth_to_blocks_launch(monkeypatch) -> None:
     app_module.launch_gui(auth=("owner", "s3cret"))
 
     assert launched.get("auth") == ("owner", "s3cret")
+
+
+def test_gui_auth_rejects_whitespace_only_credentials() -> None:
+    result = CliRunner().invoke(cli, ["gui", "--auth", " : "])
+    assert result.exit_code != 0
+    assert "--auth must be user:pass." in result.output

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any, Literal
 
@@ -56,7 +57,7 @@ _TRANSIENT_LITELLM_ERRORS = frozenset(
 )
 _PROVIDER_ERROR = re.compile(r"^\s*litellm\.(\w+):\s*")
 _WRAPPED_PROVIDER_ERROR = re.compile(r"<last_exception>\s*litellm\.(\w+):\s*")
-_PROVIDER_MESSAGE = re.compile(r'"message"\s*:\s*"([^"]+)"')
+_PROVIDER_MESSAGE = re.compile(r'"message"\s*:\s*"((?:\\.|[^"\\])+)"')
 
 
 class ProviderRejectedError(RuntimeError):
@@ -89,7 +90,13 @@ def _rejection(text: str) -> ProviderRejectedError | None:
     if kind is None:
         return None
     message = _PROVIDER_MESSAGE.search(snippet)
-    detail = message.group(1) if message else text[provider_error.end() :].partition("\n")[0]
+    if message:
+        try:
+            detail = str(json.loads(f'"{message.group(1)}"'))
+        except ValueError:
+            detail = message.group(1)
+    else:
+        detail = text[provider_error.end() :].partition("\n")[0]
     detail = re.sub(r"\s*\(request_id: [^)]*\)", "", detail).strip()
     return ProviderRejectedError(kind, detail[:200])
 
@@ -131,6 +138,15 @@ async def _arun(runtime: RuntimeExecutionLike, worker: Any, job: Any, seconds: f
             if rejected is not None:
                 raise rejected
     return report
+
+
+def report_failure_reason(report: Any, label: str | None = None) -> str:
+    errors = getattr(report, "errors", None) or []
+    detail = "; ".join(str(item) for item in errors if str(item).strip())
+    if detail:
+        return detail[:300]
+    status = getattr(report, "status", "unknown")
+    return f"{label} status={status}" if label else f"status={status}"
 
 
 async def structured_call(runtime: RuntimeExecutionLike, worker: Any, job: Any) -> Any:

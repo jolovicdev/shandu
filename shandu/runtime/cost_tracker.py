@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +23,7 @@ class CostTracker:
 
     def handle_event(self, event: Any) -> None:
         event_type = str(getattr(event, "type", "") or "").strip()
-        if event_type and event_type != "llm.completed":
+        if event_type != "llm.completed":
             return
 
         payload = getattr(event, "payload", {})
@@ -40,7 +41,9 @@ class CostTracker:
             current = self._snapshot
             self._snapshot = CostSnapshot(
                 llm_calls=current.llm_calls + 1,
-                cost_events=current.cost_events + (1 if cost is not None else 0),
+                # A price table that lacks the model reports a cost of zero,
+                # which is no price; costing.py meters runs the same way.
+                cost_events=current.cost_events + (1 if cost else 0),
                 total_cost_usd=current.total_cost_usd + (cost or 0.0),
                 total_tokens=current.total_tokens + (total_tokens or 0),
                 prompt_tokens=current.prompt_tokens + (prompt_tokens or 0),
@@ -64,23 +67,23 @@ class CostTracker:
 
     @staticmethod
     def _to_float(value: Any) -> float | None:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        if parsed < 0:
+        if not math.isfinite(parsed) or parsed < 0:
             return None
         return parsed
 
     @staticmethod
     def _to_int(value: Any) -> int | None:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if parsed < 0:
             return None

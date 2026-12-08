@@ -46,9 +46,19 @@ class SearchHit(BaseModel):
 
 def _host_matches(url: str, domains: Collection[str]) -> bool:
     try:
-        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        host = (urlparse(url).hostname or "").lower()
     except ValueError:
         return False
+    # A trailing dot names the same host, and sites are given in punycode,
+    # so a Unicode host is compared in that form; otherwise either spelling
+    # would slip past --exclude-domain.
+    host = host.rstrip(".")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").rstrip(".")
+        except UnicodeError:
+            pass
+    host = host.removeprefix("www.")
     return any(host == domain or host.endswith(f".{domain}") for domain in domains)
 
 
@@ -97,14 +107,23 @@ class SearchService:
         self._cache: OrderedDict[str, tuple[float, list[SearchHit]]] = OrderedDict()
         self._cache_ttl = 300.0
         self._inflight: dict[str, asyncio.Task[list[SearchHit]]] = {}
-        self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
+        self._search_semaphore: asyncio.Semaphore | None = None
+        self._search_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self.last_error: str | None = None
-        self._errors: dict[str, str] = {}
+        self._errors: OrderedDict[str, str] = OrderedDict()
 
     def last_error_for(self, query: str, max_results: int) -> str | None:
         # last_error holds the latest outcome only; concurrent callers need
         # the error of their own query.
         return self._errors.get(self._cache_key(query, max_results))
+
+    def _set_error(self, key: str, message: str) -> str:
+        self._errors[key] = message
+        self._errors.move_to_end(key)
+        while len(self._errors) > _SEARCH_CACHE_MAX:
+            self._errors.popitem(last=False)
+        self.last_error = message
+        return message
 
     def _cache_key(self, query: str, max_results: int) -> str:
         return f"{query}:{max_results}:{self._region}:{self._safesearch}"
@@ -126,10 +145,11 @@ class SearchService:
             self._cache.popitem(last=False)
 
     async def search(self, query: str, max_results: int) -> list[SearchHit]:
+        key = self._cache_key(query, max_results)
         if self._ddgs is None and self._api is None:
+            self._set_error(key, "No search backend available")
             return []
 
-        key = self._cache_key(query, max_results)
         cached = self._get_cached(key)
         if cached is not None:
             return cached
@@ -149,17 +169,28 @@ class SearchService:
         # other callers wait on running.
         return await asyncio.shield(task)
 
+    def _loop_semaphore(self) -> asyncio.Semaphore:
+        # A semaphore belongs to the first loop that waits on it, and an
+        # engine awaited under asyncio.run twice searches from a second loop,
+        # so each loop gets its own.
+        loop = asyncio.get_running_loop()
+        if self._search_semaphore is None or self._search_semaphore_loop is not loop:
+            self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
+            self._search_semaphore_loop = loop
+        return self._search_semaphore
+
     async def _do_search(self, key: str, query: str, max_results: int) -> list[SearchHit]:
         self._errors.pop(key, None)
-        async with self._search_semaphore:
+        async with self._loop_semaphore():
             raw, backend_errors = await self._try_backends(query, max_results)
-            if not raw and backend_errors:
-                await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
+        if not raw and backend_errors:
+            await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
+            async with self._loop_semaphore():
                 raw, backend_errors = await self._try_backends(query, max_results)
         if not raw:
             attempted = 1 if self._api is not None else len(_TEXT_BACKENDS)
             if len(backend_errors) == attempted:
-                self.last_error = self._errors[key] = "; ".join(backend_errors)[:300]
+                self._set_error(key, "; ".join(backend_errors)[:300])
                 logger.warning("All search backends failed for query %r", query)
             else:
                 self.last_error = None

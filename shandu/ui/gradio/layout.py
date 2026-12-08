@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import queue
 import textwrap
 import threading
@@ -120,11 +121,14 @@ _START_RUN_JS = """
 """
 _SHOW_REPORT_JS = """
 () => {
-  const title = document.querySelector(".shandu-strip.is-complete")
-    ? document.querySelector(".shandu-doc-title")
-    : null;
+  if (document.querySelector(".shandu-strip.is-running")) {
+    return;
+  }
+  const completed = document.querySelector(".shandu-strip.is-complete");
+  const title = completed ? document.querySelector(".shandu-doc-title") : null;
+  const target = title || (completed ? document.querySelector(".shandu-report") : null);
   document.title = title ? `Done: ${title.textContent} · Shandu` : "Shandu";
-  title?.scrollIntoView({behavior: "smooth", block: "start"});
+  target?.scrollIntoView({behavior: "smooth", block: "start"});
 }
 """
 
@@ -166,6 +170,8 @@ def _library_samples(reports: list[RecentReport]) -> list[list[str]]:
             facts.append(format_cost(report.usd_spent))
         # The list's cell cuts text at 60 characters, mid-word.
         title = textwrap.shorten(report.title, 60, placeholder=" …")
+        if title == " …" and report.title.strip():
+            title = report.title.strip()[:58].rstrip() + " …"
         samples.append([title, " · ".join(facts), report.started_at, report.run_id])
     return samples
 
@@ -192,7 +198,6 @@ def build_gui() -> gr.Blocks:
     with gr.Blocks(
         title="Shandu",
         fill_width=True,
-        elem_classes=["shandu-shell"],
     ) as demo:
         with gr.Sidebar(
             label="Settings",
@@ -216,7 +221,7 @@ def build_gui() -> gr.Blocks:
                 info="The environment variable the key goes in. Blank uses the provider's usual one.",
             )
             temperature = gr.Slider(
-                0.0, 1.0, value=defaults.temperature, step=0.05, label="Temperature"
+                0.0, 2.0, value=defaults.temperature, step=0.05, label="Temperature"
             )
             max_tokens = gr.Number(
                 value=defaults.max_tokens, label="Max tokens", precision=0, minimum=1
@@ -276,7 +281,7 @@ def build_gui() -> gr.Blocks:
                 run_button = gr.Button("Research", variant="primary")
                 stop_button = gr.Button("Stop", variant="secondary", visible=False)
             with gr.Accordion("Options", open=False, elem_classes=["shandu-options"]):
-                with gr.Row(elem_classes=["shandu-option-row", "shandu-option-row-2"]):
+                with gr.Row(elem_classes=["shandu-option-row"]):
                     depth = gr.Dropdown(choices=DEPTH_CHOICES, value="settings", label="Depth")
                     researcher = gr.Dropdown(
                         choices=RESEARCHER_CHOICES, value="pipeline", label="Researcher"
@@ -376,7 +381,7 @@ def build_gui() -> gr.Blocks:
         save_button.click(
             fn=_save_action,
             inputs=config_inputs,
-            outputs=[save_message, masthead, api_key_env, api_key_value],
+            outputs=[save_message, masthead, api_key_env, api_key_value, model, max_tokens],
             concurrency_id="shandu_runtime",
             concurrency_limit=1,
         )
@@ -470,30 +475,30 @@ def build_gui() -> gr.Blocks:
 
 
 def _save_action(
-    model_value: str,
-    api_env_value: str,
-    api_value: str,
-    temp_value: float,
-    token_value: float,
-    iter_value: float,
-    par_value: float,
-    detail_value: str,
-    depth_value: str,
-    results_value: float,
-    pages_value: float,
+    model_value: object,
+    api_env_value: object,
+    api_value: object,
+    temp_value: object,
+    token_value: object,
+    iter_value: object,
+    par_value: object,
+    detail_value: object,
+    depth_value: object,
+    results_value: object,
+    pages_value: object,
 ) -> tuple[Any, ...]:
     message = save_configuration(
         model=model_value,
         api_key_env=api_env_value,
         api_key_value=api_value,
-        temperature=float(temp_value),
+        temperature=temp_value,
         max_tokens=token_value,
-        max_iterations=int(iter_value),
-        parallelism=int(par_value),
+        max_iterations=iter_value,
+        parallelism=par_value,
         detail_level=detail_value,
         depth_policy=depth_value,
-        max_results_per_query=int(results_value),
-        max_pages_per_task=int(pages_value),
+        max_results_per_query=results_value,
+        max_pages_per_task=pages_value,
     )
     saved = load_defaults()
     return (
@@ -503,6 +508,8 @@ def _save_action(
             value=saved.api_key_env, placeholder=infer_api_key_env_name(saved.model)
         ),
         "",
+        saved.model,
+        saved.max_tokens,
     )
 
 
@@ -553,7 +560,7 @@ def _request_from_options(
         max_cost_usd = float(cost_text) if cost_text else None
     except ValueError:
         max_cost_usd = -1.0
-    if max_cost_usd is not None and not max_cost_usd > 0:
+    if max_cost_usd is not None and not (math.isfinite(max_cost_usd) and max_cost_usd > 0):
         raise ValueError(
             "Research budget takes an amount above zero, like 0.50. Leave it blank for no limit."
         )
@@ -666,6 +673,7 @@ def _run_action(
     if session:
         _ACTIVE_RUNS[session] = stop_event
 
+    worker: threading.Thread | None = None
     try:
         yield _outputs(state=state, running=True, download_path=None)
 
@@ -696,19 +704,25 @@ def _run_action(
                 error_box["error"] = _error_message(exc)
                 error_box["detail"] = f"{type(exc).__name__}: {exc}"
             finally:
-                if engine is not None:
-                    engine.close()
-                event_queue.put(None)
+                try:
+                    if engine is not None:
+                        engine.close()
+                finally:
+                    event_queue.put(None)
 
-        threading.Thread(target=run_worker, daemon=True).start()
+        worker = threading.Thread(target=run_worker, daemon=True)
+        worker.start()
 
         while True:
-            done = _apply_next_event_batch(event_queue=event_queue, state=state)
+            done, progressed = _apply_next_event_batch(event_queue=event_queue, state=state)
             if done:
                 break
-            yield _outputs(state=state, running=True, download_path=None)
+            if progressed:
+                yield _outputs(state=state, running=True, download_path=None)
     finally:
         stop_event.set()
+        if worker is not None:
+            worker.join(timeout=6.0)
         if session and _ACTIVE_RUNS.get(session) is stop_event:
             del _ACTIVE_RUNS[session]
 
@@ -754,7 +768,7 @@ def _error_message(exc: Exception) -> str:
     for name, message in _ERROR_HINTS:
         if type(exc).__name__ == name or f"litellm.{name}" in str(exc):
             return message
-    return str(exc)
+    return " ".join(str(exc).split()) or type(exc).__name__
 
 
 def _refresh_library() -> tuple[Any, Any]:
@@ -816,18 +830,21 @@ def _open_report(
 
 def _apply_next_event_batch(
     event_queue: queue.Queue[RunEvent | None], state: GuiRunState
-) -> bool:
-    event = event_queue.get()
+) -> tuple[bool, bool]:
+    try:
+        event = event_queue.get(timeout=0.5)
+    except queue.Empty:
+        return False, False
     if event is None:
-        return True
+        return True, False
     state.apply_event(event)
     while True:
         try:
             queued_event = event_queue.get_nowait()
         except queue.Empty:
-            return False
+            return False, True
         if queued_event is None:
-            return True
+            return True, True
         state.apply_event(queued_event)
 
 

@@ -291,6 +291,24 @@ def test_cited_units_ignore_code_and_links_and_keep_trailing_markers() -> None:
     ]
 
 
+def test_cited_units_skip_fences_in_lists_and_quotes() -> None:
+    body = (
+        "Caching halves latency [1].\n\n"
+        "1. Configure the cache:\n\n"
+        "    ```python\n"
+        "    sizes = [2]\n"
+        "    ```\n\n"
+        "> ```\n"
+        "> x = values[3]\n"
+        "> ```\n\n"
+        "Memory fell too [4]."
+    )
+
+    units = _cited_units(body)
+
+    assert [unit.citation_ids for unit in units] == [(1,), (4,)]
+
+
 def test_audit_never_edits_code_that_looks_like_a_marker() -> None:
     report = "Intro claim [2].\n\nUse `data[2]` as shown [2].\n\n## References\n\n- [2] x"
 
@@ -457,3 +475,98 @@ def test_auditor_rpartition_bold_sentences_and_spacing() -> None:
     assert "Revenue grew 15% [2]." in outcome.markdown
     assert "- item." in outcome.markdown
     assert desk.payloads[0]["sources"][0]["published_at"] == ["2025-01-01"]
+
+
+def test_audit_preserves_inline_code_brackets_in_verdict_and_masking() -> None:
+    from shandu.agents.auditor import CitationAuditor, _AuditPayload, _cited_units, _MarkerVerdict, _UnitVerdict
+    from shandu.contracts import CitationEntry, EvidenceRecord
+
+    line = "Call `fn[0](` safely (see docs) for details [1]."
+    units = _cited_units(line)
+    assert len(units) == 1
+    assert units[0].citation_ids == (1,)
+
+    async def arun(worker, job):
+        del worker
+        payload = json.loads(job.input.split("Input JSON:\n", 1)[1])
+        return SimpleNamespace(
+            status="completed",
+            data=_AuditPayload(
+                units=[
+                    _UnitVerdict(
+                        unit_id=u["unit_id"],
+                        markers=[_MarkerVerdict(citation_id=1, verdict="supported")],
+                    )
+                    for u in payload["units"]
+                ]
+            ),
+            metrics={},
+        )
+
+    desk = SimpleNamespace(arun=arun)
+    runtime = SimpleNamespace(settings=SimpleNamespace(model="m"), desk=desk)
+    cits = [
+        CitationEntry(
+            citation_id=1,
+            evidence_ids=["e1"],
+            url="https://a.org",
+            title="A",
+            publisher="a.org",
+            accessed_at="2026-11-27",
+        )
+    ]
+    evs = [
+        EvidenceRecord(
+            evidence_id="e1",
+            task_id="t1",
+            query="q",
+            requested_url="https://a.org",
+            title="A",
+            snippet="s",
+            extracted_text="text",
+        )
+    ]
+    outcome = asyncio.run(CitationAuditor(runtime).audit(line, cits, evs))
+    assert outcome.verdicts[0].sentence == "Call `fn[0](` safely (see docs) for details ."
+
+
+def test_auditor_code_span_punctuation_leading_marker_and_timeout(monkeypatch) -> None:
+    # A code span starting with punctuation after a period stays in the same sentence.
+    units = _cited_units("See foo. `!= 0` is false [1].")
+    assert [(u.text, u.citation_ids) for u in units] == [
+        ("See foo. `!= 0` is false [1].", (1,))
+    ]
+
+    # Stripping an unsupported marker at the start of a line leaves no leading space.
+    class StripFirstDesk:
+        async def arun(self, worker, job):
+            del worker, job
+            return SimpleNamespace(
+                status="completed",
+                data=_AuditPayload(
+                    units=[
+                        _UnitVerdict(
+                            unit_id=1,
+                            markers=[_MarkerVerdict(citation_id=1, verdict="unsupported")],
+                        )
+                    ]
+                ),
+                metrics={},
+            )
+
+    outcome = asyncio.run(
+        _auditor(StripFirstDesk()).audit("[1] Opening claim.\n\n## References\n- **[1]**", _CITATIONS[:1], _EVIDENCE[:1])
+    )
+    assert outcome.markdown.splitlines()[0] == "Opening claim."
+
+    # A timed-out batch records a clean message without a dangling colon.
+    monkeypatch.setattr("shandu.runtime.calls.STRUCTURED_CALL_SECONDS", 0.01)
+
+    class HangDesk:
+        async def arun(self, worker, job):
+            del worker, job
+            await asyncio.sleep(3600)
+
+    timed_out = asyncio.run(_auditor(HangDesk()).audit(_REPORT, _CITATIONS, _EVIDENCE))
+    assert timed_out.failures == ("citation audit batch timed out",)
+

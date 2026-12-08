@@ -372,6 +372,19 @@ def test_parse_csv_extracts_rows() -> None:
     assert "Bob | 200" in result.text
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'id,abstract\n1,"' + b"long abstract text " * 8000 + b'"\n2,short\n',
+        b'id,name\n1,"Smith, John\n' + b"2,row after the stray quote\n" * 6000,
+    ],
+)
+def test_parse_csv_reads_as_text_when_a_field_outgrows_the_csv_reader(data: bytes) -> None:
+    result = _parse_csv(data)
+    assert result.text.startswith("id,")
+    assert "Smith" in result.text or "long abstract text" in result.text
+
+
 def test_parse_plaintext_extracts_text() -> None:
     result = _parse_plaintext(b"Hello world")
     assert result.text == "Hello world"
@@ -402,6 +415,37 @@ def test_parse_plaintext_extracts_text() -> None:
 )
 def test_extract_published_at_finds_known_sources(head, expected) -> None:
     html = f"<html><head>{head}</head><body></body></html>"
+    assert _extract_published_at(html) == expected
+
+
+@pytest.mark.parametrize(
+    "head,expected",
+    [
+        (
+            '<script type="application/ld+json">{"@graph": ['
+            '{"@type": "WebPage", "dateModified": "2026-11-01"},'
+            '{"@type": "Article", "datePublished": "2015-03-02"}]}</script>',
+            "2015-03-02",
+        ),
+        (
+            '<script type="application/ld+json">'
+            '{"@type": "VideoObject", "uploadDate": "2026-10-10"}</script>'
+            '<script type="application/ld+json">'
+            '{"@type": "NewsArticle", "datePublished": "2012-05-05"}</script>',
+            "2012-05-05",
+        ),
+        ('<meta name="citation_publication_date" content="2013/04/04">', "2013/04/04"),
+        ('<meta itemprop="datePublished" content="2011-02-02">', "2011-02-02"),
+        ('<meta name="article:published_time" content="2016-08-08">', "2016-08-08"),
+    ],
+)
+def test_extract_published_at_prefers_the_publication_date_over_other_dates(
+    head, expected
+) -> None:
+    html = (
+        f"<html><head>{head}</head><body>"
+        '<header><time datetime="2026-11-30">Today</time></header></body></html>'
+    )
     assert _extract_published_at(html) == expected
 
 
@@ -485,6 +529,17 @@ def test_extract_html_dates_arxiv_paper_from_version_stamp() -> None:
     )
     assert "arXiv:2309" in html
     assert _extract_html(html).published_at == "2024-04-07"
+
+
+def test_extract_html_never_dates_a_page_by_its_copyright_footer() -> None:
+    footer = "<footer><p>Copyright © 2025 Example Media Group. All rights reserved.</p></footer>"
+    undated = _long_html("Guide", words=200).replace("</body>", f"{footer}</body>", 1)
+    assert _extract_html(undated).published_at is None
+
+    dated = undated.replace(
+        "<head>", '<head><meta property="article:published_time" content="2025-09-09">', 1
+    )
+    assert _extract_html(dated).published_at == "2025-09-09"
 
 
 def test_extract_html_caps_long_successful_extraction() -> None:
@@ -802,6 +857,23 @@ def test_extract_links_leads_with_other_hosts_and_skips_site_chrome() -> None:
     ]
 
 
+def test_extract_links_resolve_against_the_base_href() -> None:
+    from shandu.services.scrape.extraction import _extract_links
+
+    html = """<html><head><base href="/"></head><body><main>
+    <a href="papers/a.pdf">The cited paper</a>
+    <a href="https://cdn.example.com/b.pdf">Mirror of the paper</a>
+    </main></body></html>"""
+
+    links = _extract_links(html, "https://example.com/blog/2024/post")
+
+    # The split into other hosts and this one is still by the page's host.
+    assert [link.url for link in links] == [
+        "https://cdn.example.com/b.pdf",
+        "https://example.com/papers/a.pdf",
+    ]
+
+
 def test_malformed_urls_do_not_crash_scrape_links_or_contracts() -> None:
     from shandu.contracts import ResearchRequest
     from shandu.services.scrape.extraction import _extract_links
@@ -839,3 +911,54 @@ def test_extraction_latexml_xml_declaration_empty_time_and_captcha_order() -> No
     assert _detect_fetch_error(big_captcha, "verify human") == "captcha"
     latin1 = "caf\xe9".encode("latin-1")
     assert "café" in _safe_decode(latin1, None)
+
+
+def test_bs4_keeps_short_structured_page_and_non_arxiv_keeps_pub_date() -> None:
+    from shandu.services.scrape.extraction import _extract_links, _extract_with_bs4, _parse_docx
+
+    # Short structured page with lines under 35 chars must not be wiped to empty_content.
+    short_html = (
+        "<html><head><title>Metrics</title></head><body><main>"
+        "<h1>Latency</h1><p>P50: 12 ms</p><p>P99: 45 ms</p>"
+        "<table><tr><th>Mode</th><th>ms</th></tr><tr><td>Fast</td><td>12</td></tr></table>"
+        "</main></body></html>"
+    )
+    res = _extract_with_bs4(short_html)
+    assert "P50: 12 ms" in res.text
+    assert "Fast | 12" in res.text
+
+    # Non-arXiv article citing an arXiv version stamp keeps its own publication date.
+    blog_body = " ".join(["This 2026 review evaluates prior quantization studies in depth."] * 15)
+    blog_html = (
+        '<html><head><meta property="article:published_time" content="2026-05-15">'
+        "<title>2026 Quantization Review</title></head><body><article>"
+        f"<p>{blog_body} See arXiv:2309.17453v4 [cs.CL] 07 Apr 2024 for details.</p>"
+        "</article></body></html>"
+    )
+    assert _extract_html(blog_html).published_at == "2026-05-15"
+
+    # Hostless http:///path links are dropped, and malformed base_url does not crash.
+    links = _extract_links(
+        '<html><body><a href="http:///path">triple slash</a>'
+        '<a href="https://good.example/doc">valid target</a></body></html>',
+        "http://[invalid",
+    )
+    assert [link.url for link in links] == ["https://good.example/doc"]
+
+    # DOCX table cells with multiple paragraphs and <w:br/> keep word separation.
+    from docx import Document
+
+    doc = Document()
+    p = doc.add_paragraph("Line one")
+    p.runs[0].add_break()
+    p.add_run("Line two")
+    table = doc.add_table(rows=1, cols=1)
+    cell = table.cell(0, 0)
+    cell.text = "First para"
+    cell.add_paragraph("Second para")
+    buf = io.BytesIO()
+    doc.save(buf)
+    parsed = _parse_docx(buf.getvalue())
+    assert "Line one\nLine two" in parsed.text
+    assert "First para Second para" in parsed.text
+

@@ -118,45 +118,44 @@ def build_theme() -> gr.Theme:
     )
 
 
-CSS = """
-:root {
+CSS = (
+    f""":root {{
   --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --serif: 'Source Serif 4', Charter, 'Iowan Old Style', Georgia, serif;
   --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  --paper: #faf9f6;
-  --surface: #ffffff;
+  --paper: {_PAPER};
+  --surface: {_SURFACE};
   --sunken: #f3f1ec;
-  --ink: #1c1b19;
-  --ink-2: #3c3a35;
-  --ink-3: #6b6861;
-  --line: #e3dfd7;
+  --ink: {_INK};
+  --ink-2: {_INK_2};
+  --ink-3: {_INK_3};
+  --line: {_LINE};
   --line-strong: #cfc9be;
-  --accent: #9a3b23;
+  --accent: {_ACCENT};
   --accent-soft: rgba(154, 59, 35, 0.35);
   --ok: #3f6b4e;
-  --warn: #8a6520;
   --err: #9b3030;
   --measure: 34rem;
-}
+}}
 
 body.dark,
-.dark {
-  --paper: #13120f;
-  --surface: #201d18;
+.dark {{
+  --paper: {_PAPER_DARK};
+  --surface: {_SURFACE_DARK};
   --sunken: #232019;
-  --ink: #efeae1;
-  --ink-2: #d8d2c6;
-  --ink-3: #9a9488;
-  --line: #35302a;
+  --ink: {_INK_DARK};
+  --ink-2: {_INK_2_DARK};
+  --ink-3: {_INK_3_DARK};
+  --line: {_LINE_DARK};
   --line-strong: #575046;
-  --accent: #d96a45;
+  --accent: {_ACCENT_DARK};
   --accent-soft: rgba(217, 106, 69, 0.5);
   --color-accent: var(--accent);
   --ok: #7fae8b;
-  --warn: #cfa055;
   --err: #d98080;
-}
-
+}}
+"""
+    + """
 /* Keep Gradio toasts below the top-right Settings pill and legible in both themes. */
 .toast-wrap {
   top: 64px !important;
@@ -452,7 +451,10 @@ body.dark,
 
 .shandu-options input,
 .shandu-options textarea,
-.shandu-options select {
+.shandu-options select,
+.shandu-settings input,
+.shandu-settings textarea,
+.shandu-settings select {
   border-radius: 2px !important;
   font-size: 0.88rem !important;
 }
@@ -1267,13 +1269,6 @@ body.dark,
   font-weight: 600;
 }
 
-.shandu-settings input,
-.shandu-settings textarea,
-.shandu-settings select {
-  border-radius: 2px !important;
-  font-size: 0.88rem !important;
-}
-
 .shandu-settings .block {
   margin-bottom: 22px !important;
 }
@@ -1463,3 +1458,4 @@ select:focus-visible {
   }
 }
 """
+)

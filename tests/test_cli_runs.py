@@ -491,3 +491,253 @@ def test_a_printed_report_comes_before_the_run_summary(monkeypatch) -> None:
 
     assert result.exit_code == 0, result.output
     assert result.stdout.index("Body") < result.stdout.index("RUN SUMMARY")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["run", "q"], ["resume", "r1"], ["report", "r1"], ["run", "q", "--json-output"]],
+)
+def test_an_output_that_cannot_be_written_names_the_stored_report(
+    monkeypatch, tmp_path, args
+) -> None:
+    stored = tmp_path / "runs" / "r1" / "report.md"
+    stored.parent.mkdir(parents=True)
+    stored.write_text("Body", encoding="utf-8")
+
+    async def finish(*_args, progress_callback=None, **_kwargs):
+        return ResearchRunResult(run_id="r1", request=ResearchRequest(query="q"), report_markdown="Body")
+
+    engine = SimpleNamespace(
+        run=finish,
+        resume=finish,
+        rewrite_report=finish,
+        list_runs=lambda: [_stored_run("r1")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="Body"
+        ),
+        report_path=lambda run_id: stored,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+    # A regular file where the output's folder should be.
+    blocker = tmp_path / "notes.txt"
+    blocker.write_text("x", encoding="utf-8")
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, [*args, "--output", str(blocker / "report.md")]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert f"Could not write {blocker / 'report.md'}" in result.stderr
+    assert f"The report is saved in {stored}" in result.stderr
+
+
+def test_aisearch_says_when_its_output_cannot_be_written(monkeypatch, tmp_path) -> None:
+    from shandu.contracts import AISearchResult
+
+    engine = SimpleNamespace(
+        ai_search_sync=lambda **_kwargs: AISearchResult(query="q", answer_markdown="Answer"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
+    blocker = tmp_path / "notes.txt"
+    blocker.write_text("x", encoding="utf-8")
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, ["aisearch", "q", "--output", str(blocker / "answer.md")]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert f"Could not write {blocker / 'answer.md'}" in result.stderr
+
+
+def test_a_rejected_writer_key_names_its_variable_and_the_retry_keeps_the_flags(
+    monkeypatch,
+) -> None:
+    monkeypatch.setitem(config._config["api"], "model", "deepseek/deepseek-flash")
+    monkeypatch.setitem(config._config["api"], "api_key_env", "")
+
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Rewriting", metrics={"run_id": "c6e2ada6ffff"})
+        )
+        raise ProviderRejectedError("key", "OpenAIException - Incorrect API key provided")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+
+    result = CliRunner(mix_stderr=False).invoke(
+        cli, ["report", "c6e2", "--model", "openai/gpt-x", "--detail-level", "concise"]
+    )
+
+    assert result.exit_code == 1
+    assert "Set the key for openai/gpt-x in OPENAI_API_KEY" in result.stderr
+    assert (
+        "Continue with: shandu report c6e2ada6 --model openai/gpt-x --detail-level concise"
+        in result.stderr
+    )
+
+
+def test_an_unknown_writer_model_is_named_in_the_fix(monkeypatch) -> None:
+    # `shandu info` shows the configured model, not the --model just typed.
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Rewriting", metrics={"run_id": "c6e2ada6ffff"})
+        )
+        raise ProviderRejectedError("model", "LLM Provider NOT provided")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        ShanduEngine, "from_config", classmethod(lambda cls, writer_model=None: engine)
+    )
+
+    result = CliRunner(mix_stderr=False).invoke(cli, ["report", "c6e2", "--model", "typo/x"])
+
+    assert result.exit_code == 1
+    assert "Check the writer model typo/x given with --model" in result.stderr
+
+
+def test_resume_counts_iterations_from_where_the_stored_run_stopped(monkeypatch) -> None:
+    from rich.console import Console
+
+    from shandu import cli as cli_module
+    from shandu.contracts import IterationSynthesis
+
+    snapshots = []
+    new_snapshot = cli_module.ui.new_snapshot
+
+    def recording_snapshot(*args, **kwargs):
+        snapshots.append(new_snapshot(*args, **kwargs))
+        return snapshots[-1]
+
+    monkeypatch.setattr(cli_module.ui, "new_snapshot", recording_snapshot)
+    request = ResearchRequest(query="q", max_iterations=3)
+    cards: list[str] = []
+
+    async def resume(run_id, progress_callback=None):
+        progress_callback(
+            RunEvent(stage="bootstrap", message="Resuming run at iteration 2", metrics={"run_id": run_id})
+        )
+        # The card while the next iteration's plan is written.
+        card = Console(record=True, width=100, theme=cli_module.ui.theme)
+        card.print(cli_module.ui.progress(snapshots[-1], card))
+        cards.append(card.export_text())
+        return ResearchRunResult(run_id=run_id, request=request, report_markdown="Body")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("473677ec1d73484f919f35932bbdeddd", status="failed")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id,
+            request=request,
+            report_markdown="",
+            iteration_summaries=[IterationSynthesis(summary="first")],
+        ),
+        resume=resume,
+        report_path=lambda run_id: Path("missing.md"),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
+
+    result = CliRunner(mix_stderr=False).invoke(cli, ["resume", "473677ec"])
+
+    assert result.exit_code == 0, result.output
+    assert "ITERATION 2 OF 3" in cards[0]
+
+
+def test_configure_ignores_placeholder_key_and_clamps_out_of_range_defaults(monkeypatch) -> None:
+    from shandu import cli as cli_module
+
+    monkeypatch.setattr(cli_module.config, "save", lambda: None)
+    monkeypatch.setattr(cli_module, "reset_bootstrap", lambda: None)
+    monkeypatch.setattr(cli_module.config, "apply_provider_api_key", lambda: None)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "your_provider_api_key_here")
+
+    orig_model = config.get("api", "model")
+    orig_key = config.get("api", "api_key")
+    orig_temp = config.get("api", "temperature")
+    orig_tokens = config.get("api", "max_tokens")
+    orig_iters = config.get("orchestration", "max_iterations")
+    orig_par = config.get("orchestration", "parallelism")
+    try:
+        config.set("api", "model", "deepseek/deepseek-flash")
+        config.set("api", "api_key", "")
+        config.set("api", "temperature", 9.0)
+        config.set("api", "max_tokens", 0)
+        config.set("orchestration", "max_iterations", 99)
+        config.set("orchestration", "parallelism", 99)
+
+        # Accept every default with Enter.
+        result = CliRunner(mix_stderr=False).invoke(cli, ["configure"], input="\n" * 7)
+
+        assert result.exit_code == 0, result.output
+        assert "already available" not in result.stdout
+        assert config.get("api", "temperature") == 2.0
+        assert config.get("api", "max_tokens") == 1
+        assert config.get("orchestration", "max_iterations") == 8
+        assert config.get("orchestration", "parallelism") == 8
+    finally:
+        config.set("api", "model", orig_model)
+        config.set("api", "api_key", orig_key)
+        config.set("api", "temperature", orig_temp)
+        config.set("api", "max_tokens", orig_tokens)
+        config.set("orchestration", "max_iterations", orig_iters)
+        config.set("orchestration", "parallelism", orig_par)
+
+
+def test_report_strips_blank_model_and_names_configured_writer_role_key(monkeypatch) -> None:
+    seen: dict[str, object] = {}
+
+    async def rewrite_report(run_id, overrides=None, progress_callback=None):
+        del run_id, overrides, progress_callback
+        raise ProviderRejectedError("key", "Invalid API key")
+
+    engine = SimpleNamespace(
+        list_runs=lambda: [_stored_run("c6e2ada6ffff")],
+        load_run=lambda run_id: ResearchRunResult(
+            run_id=run_id, request=ResearchRequest(query="q"), report_markdown="# Old"
+        ),
+        rewrite_report=rewrite_report,
+        close=lambda: None,
+    )
+
+    def from_config(cls, writer_model=None):
+        seen["writer_model"] = writer_model
+        return engine
+
+    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(from_config))
+    orig_model = config.get("api", "model")
+    orig_models = config.get("api", "models")
+    try:
+        config.set("api", "model", "deepseek/deepseek-flash")
+        config.set("api", "models", {"writer": "anthropic/claude-sonnet-4"})
+
+        result = CliRunner(mix_stderr=False).invoke(cli, ["report", "c6e2", "--model", "   "])
+
+        assert result.exit_code == 1
+        assert seen["writer_model"] is None
+        assert "anthropic/claude-sonnet-4" in result.stdout
+        assert "ANTHROPIC_API_KEY" in result.stderr
+    finally:
+        config.set("api", "model", orig_model)
+        config.set("api", "models", orig_models)
+

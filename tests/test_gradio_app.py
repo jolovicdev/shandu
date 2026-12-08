@@ -594,3 +594,27 @@ def test_gradio_state_run_id_recoverable_error_multi_iter_and_fences() -> None:
     assert "Real Title" in state.title_html()
     assert "# not a title" in state.body_markdown()
     assert "[RFC [1] spec](https://x.org) [[1]](#ref-1)." in state.body_markdown()
+
+
+def test_citation_links_skip_code_fenced_in_list_items_and_quotes() -> None:
+    # The report renderer leaves these fences byte for byte; the GUI must not
+    # turn the code's subscripts into citation links either.
+    state = GuiRunState()
+    state.report_markdown = (
+        "# Title\n\n## Steps\n\n1. Load the cache [1].\n\n    ```python\n    cache = layers[1]\n    ```\n\n"
+        "> ```\n> sizes = [1]\n> ```\n\n## References\n\n- **[1] a.org** - \"A\".\n"
+    )
+
+    body = state.body_markdown()
+
+    assert "1. Load the cache [[1]](#ref-1)." in body
+    assert "    cache = layers[1]\n" in body
+    assert "> sizes = [1]\n" in body
+
+
+def test_gradio_error_message_non_empty_and_show_report_js_keeps_running_title() -> None:
+    from shandu.ui.gradio import layout as gradio_layout
+
+    assert gradio_layout._error_message(TimeoutError()) == "TimeoutError"
+    assert ".shandu-strip.is-running" in gradio_layout._SHOW_REPORT_JS
+

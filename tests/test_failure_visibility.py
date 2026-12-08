@@ -781,3 +781,58 @@ def test_async_runner_rejects_same_thread_reentry() -> None:
             runner.run(asyncio.sleep(0))
 
     runner.run(nested())
+
+
+def test_lead_planner_empty_plan_guard_today_field_and_empty_evidence_stop_reason() -> None:
+    import json
+
+    from shandu.agents.lead import _PlanPayload
+    from shandu.contracts import IterationSynthesis
+
+    captured: list[dict] = []
+
+    class EmptyPlanDesk:
+        def __init__(self, continue_loop: bool) -> None:
+            self.continue_loop = continue_loop
+
+        async def arun(self, worker, job):
+            del worker
+            captured.append(json.loads(job.input.split("Input JSON:\n", 1)[1]))
+            return SimpleNamespace(
+                status="completed",
+                data=_PlanPayload(
+                    goals=[],
+                    subagent_tasks=[],
+                    continue_loop=self.continue_loop,
+                    stop_reason="done" if not self.continue_loop else None,
+                ),
+                metrics={},
+            )
+
+    # Empty plan with continue_loop=True falls back instead of aborting research.
+    lead1 = LeadAgent(runtime=_ModelRuntime(EmptyPlanDesk(continue_loop=True)))
+    plan1 = asyncio.run(
+        lead1.create_iteration_plan(_request(), 0, [], [])
+    )
+    assert lead1.fallback_count == 1
+    assert plan1.subagent_tasks
+    assert "today" in captured[-1]
+
+    # Empty plan with continue_loop=False is accepted as a stop signal.
+    lead2 = LeadAgent(runtime=_ModelRuntime(EmptyPlanDesk(continue_loop=False)))
+    plan2 = asyncio.run(
+        lead2.create_iteration_plan(_request(), 1, [IterationSynthesis(summary="s")], [])
+    )
+    assert lead2.fallback_count == 0
+    assert plan2.subagent_tasks == []
+
+    # Synthesizer payload includes today, and fallback names empty evidence accurately.
+    synth_lead = LeadAgent(runtime=_ModelRuntime(_FailedDesk()))
+    synth = asyncio.run(
+        synth_lead.synthesize_iteration(
+            ResearchRequest(query="q", max_iterations=3), 0, [], []
+        )
+    )
+    assert synth.continue_loop is False
+    assert synth.stop_reason == "No evidence collected"
+

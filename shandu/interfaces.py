@@ -24,14 +24,6 @@ if TYPE_CHECKING:
     from .services.report import RenderedReport
 
 
-class DeskLike(Protocol):
-    async def arun(self, worker: Any, job: Any) -> Any: ...
-
-
-class RuntimeSettingsLike(Protocol):
-    model: str
-
-
 class RuntimeExecutionLike(Protocol):
     settings: Any
     desk: Any
@@ -53,13 +45,11 @@ class ScrapedPageLike(Protocol):
     title: str
     site_name: str | None
     text: str
-    blocks: Any
     domain: str
     fetched_at: Any
     published_at: str | None
     fetch_error: str | None
     content_type: str | None
-    http_status: int | None
 
 
 class SearchServiceLike(Protocol):

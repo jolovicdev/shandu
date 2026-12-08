@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 from concurrent.futures import Future
 from typing import Any
@@ -36,18 +37,66 @@ class AsyncRunner:
         try:
             self._start()
             self._ready.wait()
-            if self._loop is None:
+            loop = self._loop
+            if loop is None:
                 raise RuntimeError("Async runner loop is not initialized")
             done = threading.Event()
-
-            async def _tracked() -> Any:
-                try:
-                    return await awaitable
-                finally:
-                    done.set()
-
-            future = asyncio.run_coroutine_threadsafe(_tracked(), self._loop)
+            future: Future[Any] = Future()
             setattr(future, "_shandu_done", done)
+
+            def _schedule() -> None:
+                if future.cancelled():
+                    close = getattr(awaitable, "close", None)
+                    if callable(close):
+                        close()
+                    done.set()
+                    return
+                try:
+                    task = asyncio.ensure_future(awaitable, loop=loop)
+                except BaseException as exc:
+                    close = getattr(awaitable, "close", None)
+                    if callable(close):
+                        close()
+                    try:
+                        if not future.done():
+                            future.set_exception(exc)
+                    except concurrent.futures.InvalidStateError:
+                        pass
+                    finally:
+                        done.set()
+                    return
+
+                def _on_task_done(finished: asyncio.Future[Any]) -> None:
+                    try:
+                        # Always retrieve any task exception so cancellation
+                        # racing a failure never logs an unretrieved exception.
+                        exc = None if finished.cancelled() else finished.exception()
+                        if future.done():
+                            return
+                        if finished.cancelled():
+                            future.cancel()
+                        else:
+                            try:
+                                if exc is not None:
+                                    future.set_exception(exc)
+                                else:
+                                    future.set_result(finished.result())
+                            except concurrent.futures.InvalidStateError:
+                                # The caller cancelled after the check above;
+                                # its cancellation stands.
+                                pass
+                    finally:
+                        done.set()
+
+                task.add_done_callback(_on_task_done)
+
+                def _on_future_done(resolved: Future[Any]) -> None:
+                    if resolved.cancelled():
+                        loop.call_soon_threadsafe(task.cancel)
+
+                future.add_done_callback(_on_future_done)
+
+            loop.call_soon_threadsafe(_schedule)
             return future
         except BaseException:
             close = getattr(awaitable, "close", None)
@@ -65,7 +114,11 @@ class AsyncRunner:
         else:
             try:
                 future.result(timeout=timeout)
-            except BaseException:
+            except (
+                concurrent.futures.CancelledError,
+                concurrent.futures.TimeoutError,
+                Exception,
+            ):
                 pass
 
     def run(self, awaitable: Any) -> Any:

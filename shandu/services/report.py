@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,6 +13,13 @@ from .run_store import default_run_store
 # the marker passes run. Null bytes cannot appear in model output, and the
 # token carries no brackets, pipes, or markdown structure the passes scan for.
 _PROTECTED_TEMPLATE = "\x00shandu-protected-{}:\x00"
+_PROTECTED_INDEX = re.compile(_PROTECTED_TEMPLATE.format(r"(\d+)"))
+
+# A line that opens or closes a fenced code block. A fence inside a list item
+# sits at the item's indentation, which can run past three spaces, and one in
+# a block quote follows its ">" marks. The citation auditor shares this so both
+# passes see the same code as code.
+FENCE_LINE = re.compile(r"^((?:[ \t]*>)*)[ \t]*(`{3,}|~{3,})(.*)$")
 
 # Inline code spans pair identical backtick runs; the backreference keeps
 # double-backtick spans containing single backticks intact.
@@ -104,16 +111,13 @@ class ReportService:
             else self._render_from_sections(request, draft)
         )
         prose, protected = self._extract_protected_segments(markdown)
-        prose = self._strip_provenance_columns(prose)
+        prose = self._strip_provenance_columns(prose, protected)
         prose = self._strip_horizontal_rules(prose)
-        normalized = self._normalize_citation_markers(prose, citations)
-        normalized, normalized_citations = self._reindex_citation_numbers(
-            normalized, citations
-        )
-        body = self._strip_references_section(normalized, protected)
+        prose = self._strip_references_section(prose, protected)
+        body = self._normalize_citation_markers(prose, citations)
         body, normalized_citations = self._filter_and_reindex_used_citations(
             body,
-            normalized_citations,
+            citations,
         )
         body = self._restore_protected_segments(body, protected)
         reference_lines = self._reference_lines(normalized_citations)
@@ -170,7 +174,9 @@ class ReportService:
             )
         return lines
 
-    def _strip_provenance_columns(self, markdown: str) -> str:
+    def _strip_provenance_columns(
+        self, markdown: str, protected: Sequence[str] = ()
+    ) -> str:
         lines = markdown.splitlines()
         output: list[str] = []
         index = 0
@@ -182,7 +188,7 @@ class ReportService:
             block_end = index
             while block_end < len(lines) and self._is_table_row(lines[block_end]):
                 block_end += 1
-            output.extend(self._rewrite_table(lines[index:block_end]))
+            output.extend(self._rewrite_table(lines[index:block_end], protected))
             index = block_end
         return "\n".join(output)
 
@@ -193,9 +199,12 @@ class ReportService:
 
     @staticmethod
     def _split_row(line: str) -> list[str]:
-        return [cell.strip() for cell in line.strip().strip("|").split("|")]
+        return [
+            cell.strip()
+            for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))
+        ]
 
-    def _rewrite_table(self, rows: list[str]) -> list[str]:
+    def _rewrite_table(self, rows: list[str], protected: Sequence[str] = ()) -> list[str]:
         if len(rows) < 2:
             return rows
         header = self._split_row(rows[0])
@@ -215,10 +224,28 @@ class ReportService:
         if any(len(cells) != len(header) for cells in body):
             return rows
 
-        marker_pattern = re.compile(r"\[(?:[A-Za-z0-9_-]{1,64}|\d+(?:\s*,\s*\d+)+)\]")
+        marker_pattern = re.compile(
+            r"\[(?:\d+[ \t]*[-\u2013][ \t]*\d+|[A-Za-z0-9_-]{1,64}|\d+(?:\s*,\s*\d+)+)\]"
+        )
+
+        def cites(cell: str) -> bool:
+            # Stashed links start with "[", stashed code spans with a backtick.
+            return bool(marker_pattern.search(cell)) or any(
+                int(number) < len(protected) and protected[int(number)].startswith("[")
+                for number in _PROTECTED_INDEX.findall(cell)
+            )
+
+        # A column named like provenance that holds no marker or link is data,
+        # such as the energy sources in a generation-mix table, and stays.
+        banned = {index for index in banned if any(cites(cells[index]) for cells in body)}
+        if not banned:
+            return rows
+
+        # A table inside a list item keeps the item's indentation.
+        indent = rows[0][: len(rows[0]) - len(rows[0].lstrip())]
 
         def join(cells: list[str]) -> str:
-            return "| " + " | ".join(cells) + " |"
+            return indent + "| " + " | ".join(cells) + " |"
 
         rewritten = [
             join([cell for index, cell in enumerate(header) if index not in banned]),
@@ -245,8 +272,8 @@ class ReportService:
         self, markdown: str, protected: list[str]
     ) -> str:
         heading_pattern = re.compile(
-            r"^\s{0,3}(#{1,6}\s*)?(?:key\s+)?"
-            r"(?:references?|sources?|bibliography|citations?)\s*:?\s*$",
+            r"^\s{0,3}(#{1,6}\s*)?(?:\*\*|__)?(?:key\s+)?"
+            r"(?:references?|sources?|bibliography|citations?)\s*:?(?:\*\*|__)?\s*$",
             re.IGNORECASE,
         )
         lines = markdown.splitlines()
@@ -279,11 +306,7 @@ class ReportService:
             return len(lines)
         # The trigger line is tested with protected segments resolved so a
         # link or code span inside an entry still reads as one.
-        candidate = lines[cursor].strip()
-        for index, segment in enumerate(protected):
-            token = _PROTECTED_TEMPLATE.format(index)
-            if token in candidate:
-                candidate = candidate.replace(token, segment)
+        candidate = self._restore_protected_segments(lines[cursor].strip(), protected)
         if not self._looks_like_reference_entry(candidate):
             return None
         end = cursor + 1
@@ -292,11 +315,7 @@ class ReportService:
             if boundary and len(boundary.group(1)) <= level:
                 break
             if level == 7 and lines[end].strip():
-                resolved = lines[end].strip()
-                for index, segment in enumerate(protected):
-                    token = _PROTECTED_TEMPLATE.format(index)
-                    if token in resolved:
-                        resolved = resolved.replace(token, segment)
+                resolved = self._restore_protected_segments(lines[end].strip(), protected)
                 if not (
                     self._looks_like_reference_entry(resolved)
                     or lines[end].startswith((" ", "\t"))
@@ -307,7 +326,7 @@ class ReportService:
 
     @staticmethod
     def _looks_like_reference_entry(line: str) -> bool:
-        if re.match(r"^(?:[-*+]\s*)?(?:\[\d+\]|\d+[.)])\s+", line):
+        if re.match(r"^(?:[-*+]\s*)?(?:\*\*|__)?(?:\[\d+\]|\d+[.)])(?:\*\*|__)?\s+", line):
             return True
         # A bulleted item carrying a URL or markdown link is a bibliography
         # entry; the same URL in running prose is not.
@@ -323,7 +342,7 @@ class ReportService:
         # Only blank-line-surrounded rules; a setext heading underline
         # ("Title\n---") has text directly above and must survive.
         return re.sub(
-            r"(\n[ \t]*\n)(?:-{3,}|\*{3,}|_{3,})[ \t]*\n",
+            r"(\n[ \t]*\n)[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})(?:\n|$)",
             r"\1",
             markdown,
         )
@@ -343,17 +362,23 @@ class ReportService:
         fence: list[str] = []
         fence_char = ""
         fence_len = 0
-        fence_pattern = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+        fence_quotes = 0
         for line in markdown.splitlines(keepends=True):
             line_body = line.rstrip("\r\n")
             line_end = line[len(line_body) :]
-            fence_match = fence_pattern.match(line_body)
+            fence_match = FENCE_LINE.match(line_body)
             if fence_match:
-                marker, info = fence_match.group(1), fence_match.group(2)
+                prefix, marker, info = (
+                    fence_match.group(1),
+                    fence_match.group(2),
+                    fence_match.group(3),
+                )
+                quote_depth = prefix.count(">")
                 if fence_char:
                     fence.append(line)
                     if (
-                        marker[0] == fence_char
+                        quote_depth == fence_quotes
+                        and marker[0] == fence_char
                         and len(marker) >= fence_len
                         and not info.strip()
                     ):
@@ -367,10 +392,12 @@ class ReportService:
                         fence = []
                         fence_char = ""
                         fence_len = 0
+                        fence_quotes = 0
                     continue
                 if not (marker[0] == "`" and "`" in info):
                     fence_char = marker[0]
                     fence_len = len(marker)
+                    fence_quotes = quote_depth
                     fence.append(line)
                     continue
             if fence_char:
@@ -430,6 +457,13 @@ class ReportService:
             )
         return markdown
 
+    @staticmethod
+    def _clean_citations_whitespace(text: str) -> str:
+        text = re.sub(r"(\[(\d+)\])(?:[ \t\u00a0]*\[\2\])+", r"[\2]", text)
+        text = re.sub(r"(?<![ \t])[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
     def _normalize_citation_markers(
         self,
         markdown: str,
@@ -453,78 +487,68 @@ class ReportService:
                 if evidence_id:
                     evidence_to_number[evidence_id] = number
 
-        # A dropped marker takes the spaces before it, so "size [99]." reads
+        # A dropped marker run takes the spaces before it, so "size [99]." reads
         # "size." rather than "size .", except at a line start, where they are
-        # indentation. Matching starts only where a run of spaces starts, which
-        # keeps a long run linear.
-        marker_pattern = re.compile(
-            r"(?<![ \t\u00a0])([ \t\u00a0]*)\[([A-Za-z0-9_-]{1,64})\]"
+        # indentation. Matching a full adjacent cluster keeps the space before
+        # any surviving marker in "word [99][1].". A range such as [2-4] or
+        # [2–4] counts as one marker.
+        marker_token = r"\d+[ \t]*[-\u2013][ \t]*\d+|[A-Za-z0-9_-]{1,64}"
+        cluster_pattern = re.compile(
+            rf"(?<![ \t\u00a0])([ \t\u00a0]*)((?:\[(?:{marker_token})\])+)"
         )
+        token_pattern = re.compile(rf"\[({marker_token})\]")
+        range_pattern = re.compile(r"(\d+)[ \t]*[-\u2013][ \t]*(\d+)")
 
         def replace(match: re.Match[str]) -> str:
-            space, token = match.groups()
+            space, cluster = match.groups()
             starts_line = match.start() == 0 or match.string[match.start() - 1] == "\n"
-            dropped = space if starts_line else ""
-            if token.isdigit():
-                if token in valid_numbers:
-                    return f"{space}[{int(token)}]"
-                return dropped
-            mapped = evidence_to_number.get(token)
-            if mapped:
-                return f"{space}[{mapped}]"
-            if re.fullmatch(r"[0-9a-fA-F]{32}", token):
-                return dropped
-            return match.group(0)
+            kept: list[str] = []
+            for token_match in token_pattern.finditer(cluster):
+                token = token_match.group(1)
+                span = range_pattern.fullmatch(token)
+                if token.isdigit():
+                    if token in valid_numbers:
+                        kept.append(f"[{int(token)}]")
+                elif span:
+                    # A range expands only when every number in it is a live
+                    # citation; a numeric interval such as [0–1] stays as
+                    # printed, as a group such as [0, 1] does.
+                    first, last = int(span.group(1)), int(span.group(2))
+                    if first <= last and all(
+                        str(number) in valid_numbers for number in range(first, last + 1)
+                    ):
+                        kept.extend(f"[{number}]" for number in range(first, last + 1))
+                    else:
+                        kept.append(token_match.group(0))
+                elif token in evidence_to_number:
+                    kept.append(f"[{evidence_to_number[token]}]")
+                elif not re.fullmatch(r"[0-9a-fA-F]{32}", token):
+                    kept.append(token_match.group(0))
+            if not kept:
+                return space if starts_line else ""
+            return f"{space}{''.join(kept)}"
 
-        text = marker_pattern.sub(replace, markdown)
-        text = re.sub(r"(\[(\d+)\])(?:\s*\[\2\])+", r"[\2]", text)
+        text = cluster_pattern.sub(replace, markdown)
         text = _PLACEHOLDER_MARKER.sub("", text)
-        text = re.sub(r"(?<![ \t])[ \t]+\n", "\n", text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
-
-    def _reindex_citation_numbers(
-        self,
-        markdown: str,
-        citations: list[CitationEntry],
-    ) -> tuple[str, list[CitationEntry]]:
-        if not citations:
-            return markdown, []
-
-        ordered = sorted(citations, key=lambda item: item.citation_id)
-        id_map = {
-            str(entry.citation_id): index
-            for index, entry in enumerate(ordered, start=1)
-        }
-
-        pattern = re.compile(r"\[(\d+)\]")
-
-        def replace(match: re.Match[str]) -> str:
-            token = match.group(1)
-            mapped = id_map.get(token)
-            if mapped is None:
-                return match.group(0)
-            return f"[{mapped}]"
-
-        normalized_markdown = pattern.sub(replace, markdown)
-        normalized_markdown = re.sub(
-            r"(\[(\d+)\])(?:\s*\[\2\])+", r"[\2]", normalized_markdown
-        )
-
-        normalized_citations: list[CitationEntry] = []
-        for index, entry in enumerate(ordered, start=1):
-            normalized_citations.append(entry.model_copy(update={"citation_id": index}))
-        return normalized_markdown, normalized_citations
+        return self._clean_citations_whitespace(text)
 
     def _filter_and_reindex_used_citations(
         self,
         body: str,
         citations: list[CitationEntry],
     ) -> tuple[str, list[CitationEntry]]:
+        if not citations:
+            return self._clean_citations_whitespace(body), []
+
         marker_pattern = re.compile(r"\[(\d+)\]")
         used_markers = [int(token) for token in marker_pattern.findall(body)]
-        if not used_markers or not citations:
-            return body, citations
+        if not used_markers:
+            ordered = sorted(citations, key=lambda item: item.citation_id)
+            reindexed = [
+                entry.model_copy(update={"citation_id": index})
+                for index, entry in enumerate(ordered, start=1)
+            ]
+            return self._clean_citations_whitespace(body), reindexed
 
         ordered_used = list(OrderedDict.fromkeys(used_markers))
         citation_by_id = {entry.citation_id: entry for entry in citations}
@@ -546,7 +570,4 @@ class ReportService:
             return f"[{mapped}]"
 
         normalized_body = marker_pattern.sub(replace, body)
-        normalized_body = re.sub(r"(\[(\d+)\])(?:\s*\[\2\])+", r"[\2]", normalized_body)
-        normalized_body = re.sub(r"(?<![ \t])[ \t]+\n", "\n", normalized_body)
-        normalized_body = re.sub(r"\n{3,}", "\n\n", normalized_body).strip()
-        return normalized_body, kept_entries
+        return self._clean_citations_whitespace(normalized_body), kept_entries

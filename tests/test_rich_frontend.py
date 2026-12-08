@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import time
 from datetime import datetime, timezone
 
@@ -354,14 +355,33 @@ def test_print_event_keeps_the_whole_line_when_the_output_is_not_a_terminal() ->
     assert url in text and "q" * 40 in text
 
 
+class _Screen(io.StringIO):
+    """A terminal a person is watching."""
+
+    def isatty(self) -> bool:
+        return True
+
+
 def test_print_event_crops_to_one_line_on_a_terminal() -> None:
+    url = "https://example.com/" + "a-long-path/" * 8
+    event = _event("Task t1 extracted page", "t1", payload={"url": url})
+
+    text = _printed([event], force_terminal=True, force_interactive=True, file=_Screen())
+
+    assert len(text.splitlines()) == 1
+    assert len(text.splitlines()[0]) == 60 and text.splitlines()[0].endswith("…")
+
+
+def test_print_event_keeps_the_whole_line_in_a_log_under_force_color() -> None:
+    # FORCE_COLOR, which CI sets to color its logs, makes Rich call a log
+    # file a terminal.
     url = "https://example.com/" + "a-long-path/" * 8
     event = _event("Task t1 extracted page", "t1", payload={"url": url})
 
     text = _printed([event], force_terminal=True)
 
     assert len(text.splitlines()) == 1
-    assert len(text.splitlines()[0]) == 60 and text.splitlines()[0].endswith("…")
+    assert url in text
 
 
 def test_snapshot_takes_the_run_id_from_the_first_event_and_the_last() -> None:
@@ -441,3 +461,58 @@ def test_event_line_words_why_a_page_was_not_read() -> None:
     )
 
     assert "blocked (403)" in ui.event_line(event, snapshot).plain
+
+
+def test_snapshot_advances_to_cite_on_early_stop_and_summary_avoids_none_counts() -> None:
+    ui = ShanduUI(console=Console(record=True, width=120))
+    snapshot = ui.new_snapshot(ResearchRequest(query="q", max_iterations=4), model="m")
+    snapshot.apply(
+        RunEvent(
+            stage="synthesize",
+            message="Cost budget reached; writing the report",
+            iteration=0,
+            metrics={"usd_spent": 0.5, "max_cost_usd": 0.5},
+        )
+    )
+    assert snapshot.phase == "cite"
+
+    text = _summary_text(cost_coverage="partial", usd_spent=0.05)
+    assert "$0.0500" in text
+    assert "None of None" not in text
+
+
+def test_rewrite_task_label_handles_numeric_and_short_ids_and_ui_pluralization() -> None:
+    from shandu.contracts import AISearchResult, AISearchSource
+    from shandu.ui.formatting import rewrite_task_label
+
+    assert rewrite_task_label("Task 1 started", "1", "Subagent 1") == "Subagent 1 started"
+    assert (
+        rewrite_task_label("Task 1 searching query", "1", "Subagent 10")
+        == "Subagent 10 searching query"
+    )
+    assert (
+        rewrite_task_label("Task a extracted page", "a", "Subagent 1")
+        == "Subagent 1 extracted page"
+    )
+    assert (
+        rewrite_task_label("Task search searching query", "search", "Subagent 1")
+        == "Subagent 1 searching query"
+    )
+
+    assert "1 model call fell back to a simpler answer" in _summary_text(agent_fallbacks=1)
+    assert "2 model calls fell back to a simpler answer" in _summary_text(agent_fallbacks=2)
+
+    console = Console(record=True, width=100)
+    ai = AISearchResult(
+        query="q",
+        answer_markdown="# A",
+        sources=[
+            AISearchSource(title=f"Title {i}", url=f"https://example.com/{i}", snippet="s")
+            for i in range(12)
+        ],
+    )
+    console.print(ShanduUI(console=console).sources(ai))
+    rendered = console.export_text()
+    assert "and 2 more" in rendered
+    assert "12" in rendered
+

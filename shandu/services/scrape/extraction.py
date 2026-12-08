@@ -8,7 +8,7 @@ import threading
 import warnings
 import zipfile
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime
 from html import unescape
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -89,13 +89,17 @@ _HTML_CAPTURED_TAGS = {
 }
 
 
-def _trafilatura_xml_to_blocks(xml_str: str) -> list[ContentBlock]:
+def _trafilatura_xml_to_blocks(xml_or_soup: str | BeautifulSoup) -> list[ContentBlock]:
     blocks: list[ContentBlock] = []
-    if not xml_str:
+    if not xml_or_soup:
         return blocks
     try:
-        soup = BeautifulSoup(xml_str, "lxml-xml")
-        for elem in soup.find_all(True):
+        soup = (
+            xml_or_soup
+            if isinstance(xml_or_soup, BeautifulSoup)
+            else BeautifulSoup(xml_or_soup, "lxml-xml")
+        )
+        for elem in soup.find_all(sorted(_XML_CAPTURED_TAGS)):
             # A node nested in an already-captured ancestor (p in quote,
             # p in table cell) would emit its text twice.
             if any(parent.name in _XML_CAPTURED_TAGS for parent in elem.parents):
@@ -118,8 +122,10 @@ def _trafilatura_xml_to_blocks(xml_str: str) -> list[ContentBlock]:
                 rows: list[str] = []
                 for row in elem.find_all("row"):
                     cells = [cell.get_text(" ", strip=True) for cell in row.find_all("cell")]
-                    rows.append(" | ".join(cells))
-                blocks.append(ContentBlock(type="table", text="\n".join(rows)))
+                    if any(cells):
+                        rows.append(" | ".join(cells))
+                if rows:
+                    blocks.append(ContentBlock(type="table", text="\n".join(rows)))
             elif tag == "figcaption":
                 blocks.append(ContentBlock(type="caption", text=text))
     except Exception:
@@ -160,6 +166,7 @@ def _soup_to_blocks(soup: Tag) -> list[ContentBlock]:
 def _extract_with_trafilatura(html: str) -> _ExtractionResult | None:
     try:
         import trafilatura
+        from trafilatura.settings import set_date_params
 
         xml_result = trafilatura.extract(
             html,
@@ -168,16 +175,22 @@ def _extract_with_trafilatura(html: str) -> _ExtractionResult | None:
             include_comments=False,
             include_tables=True,
             include_images=False,
+            # The extensive date search reads a copyright footer's year as
+            # 1 January of it, which dates an undated page to a day and
+            # makes --since skip it. Built per call: it carries today as the
+            # latest date it accepts.
+            date_extraction_params=set_date_params(False),
         )
         if not xml_result:
             return None
         # Title and date are attributes of <doc>; the body carries the blocks.
-        doc = BeautifulSoup(xml_result, "lxml-xml").find("doc")
+        soup = BeautifulSoup(xml_result, "lxml-xml")
+        doc = soup.find("doc")
         raw_title = doc.get("title", "") if doc is not None else ""
         raw_date = doc.get("date", "") if doc is not None else ""
         title = raw_title.strip() if isinstance(raw_title, str) else ""
         published_at = (raw_date.strip() if isinstance(raw_date, str) else "") or None
-        blocks = _trafilatura_xml_to_blocks(xml_result)
+        blocks = _trafilatura_xml_to_blocks(soup)
         text = "\n".join(block.text for block in blocks).strip()
         if len(text.split()) < _MIN_ARTICLE_WORDS:
             return None
@@ -224,9 +237,13 @@ def _extract_with_bs4(html: str) -> _ExtractionResult:
     blocks = _soup_to_blocks(section)
     total_words = len(" ".join(b.text for b in blocks).split())
     if total_words < 120:
-        blocks = []
-        for line in _clean_blocks(line for line in section.get_text("\n").splitlines()):
-            blocks.append(ContentBlock(type="paragraph", text=line))
+        fallback_blocks = [
+            ContentBlock(type="paragraph", text=line)
+            for line in _clean_blocks(line for line in section.get_text("\n").splitlines())
+        ]
+        fallback_words = len(" ".join(b.text for b in fallback_blocks).split())
+        if fallback_words > total_words:
+            blocks = fallback_blocks
 
     text = "\n".join(b.text for b in blocks).strip()
     if len(text) > _MAX_EXTRACTED_CHARS:
@@ -258,28 +275,45 @@ def _arxiv_stamp_date(html: str) -> str | None:
         return None
 
 
-def _extract_html(html: str) -> _ExtractionResult:
+def _extract_html(
+    html: str, document: lxml.html.HtmlElement | None = None
+) -> _ExtractionResult:
     result = _extract_with_trafilatura(html)
     if result is None:
         result = _extract_with_readability(html)
     if result is None:
         result = _extract_with_bs4(html)
-    result.site_name = _extract_site_name(html)
-    result.published_at = _arxiv_stamp_date(html) or result.published_at
+    doc = document if document is not None else _parse_html(html)
+    result.site_name = _extract_site_name(html, document=doc)
+    is_latexml = "ltx_document" in html or "ltx_title_document" in html
+    if is_latexml:
+        result.published_at = (
+            _arxiv_stamp_date(html)
+            or result.published_at
+            or _extract_published_at(html, document=doc)
+        )
+    else:
+        result.published_at = (
+            result.published_at
+            or _extract_published_at(html, document=doc)
+            or _arxiv_stamp_date(html)
+        )
     if "ltx_title_document" in html:
-        result.title = _latexml_title(html) or result.title
+        result.title = _latexml_title(html, document=doc) or result.title
     return result
 
 
-def _latexml_title(html: str) -> str:
+def _latexml_title(
+    html: str, document: lxml.html.HtmlElement | None = None
+) -> str:
     """The title of a LaTeXML page (arXiv HTML) from its heading.
 
     The heading carries the author footnotes and each formula's TeX source,
     which go, and line breaks that the page's <title> drops without a space,
     as in "ChangesKV-Cache".
     """
-    document = _parse_html(html)
-    headings = document.find_class("ltx_title_document") if document is not None else []
+    doc = document if document is not None else _parse_html(html)
+    headings = doc.find_class("ltx_title_document") if doc is not None else []
     for heading in headings:
         for note in heading.xpath(
             './/*[contains(@class, "ltx_note") or contains(@class, "ltx_pubnotes")]'
@@ -395,7 +429,12 @@ _PDF_PLACEHOLDER_TITLE = re.compile(
 def _pdf_creation_date(metadata: dict[str, Any]) -> str | None:
     # PDF dates look like D:20251029105853-04'00'.
     match = re.match(r"D:(\d{4})(\d{2})(\d{2})", metadata.get("creationDate") or "")
-    return "-".join(match.groups()) if match else None
+    if match is None:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
+    except ValueError:
+        return None
 
 
 # MuPDF is not thread-safe and pages are parsed in worker threads, so one
@@ -449,7 +488,15 @@ def _check_zip_size(data: bytes) -> None:
             raise _ParseError("non_text_content", "Archive exceeds uncompressed size limit")
 
 
-def _decode_text_bytes(data: bytes, charset: str | None) -> str:
+_META_CHARSET = re.compile(
+    rb'<meta[^>]+charset\s*=\s*["\']?\s*([A-Za-z0-9._-]+)',
+    re.IGNORECASE,
+)
+
+
+def _decode_text_bytes(
+    data: bytes, charset: str | None, *, inspect_html_meta: bool = False
+) -> str:
     if charset:
         try:
             return data.decode(charset, errors="replace").lstrip("\ufeff")
@@ -459,6 +506,15 @@ def _decode_text_bytes(data: bytes, charset: str | None) -> str:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         pass
+    if inspect_html_meta:
+        meta = _META_CHARSET.search(data[:4096])
+        if meta:
+            declared = meta.group(1).decode("ascii", errors="ignore").strip()
+            if declared:
+                try:
+                    return data.decode(declared, errors="replace").lstrip("\ufeff")
+                except LookupError:
+                    pass
     try:
         import chardet
 
@@ -468,6 +524,36 @@ def _decode_text_bytes(data: bytes, charset: str | None) -> str:
     except Exception:
         pass
     return data.decode("utf-8-sig", errors="replace")
+
+
+def _iter_docx_blocks(container: Any, qn: Any) -> Iterable[Any]:
+    w_p = qn("w:p")
+    w_tbl = qn("w:tbl")
+    w_sdt = qn("w:sdt")
+    w_sdt_content = qn("w:sdtContent")
+    for child in container:
+        if child.tag in (w_p, w_tbl):
+            yield child
+        elif child.tag == w_sdt:
+            content = child.find(w_sdt_content)
+            if content is not None:
+                yield from _iter_docx_blocks(content, qn)
+
+
+def _docx_paragraph_text(paragraph: Any, qn: Any) -> str:
+    w_t = qn("w:t")
+    w_br = qn("w:br")
+    w_cr = qn("w:cr")
+    w_tab = qn("w:tab")
+    parts: list[str] = []
+    for node in paragraph.iter():
+        if node.tag == w_t:
+            parts.append(node.text or "")
+        elif node.tag in (w_br, w_cr):
+            parts.append("\n")
+        elif node.tag == w_tab:
+            parts.append(" ")
+    return "".join(parts).strip()
 
 
 def _parse_docx(data: bytes) -> _ExtractionResult:
@@ -480,29 +566,26 @@ def _parse_docx(data: bytes) -> _ExtractionResult:
         title = (doc.core_properties.title or "").strip()
         lines: list[str] = []
         chars = 0
-        for child in doc.element.body:
+        for child in _iter_docx_blocks(doc.element.body, qn):
             if chars >= _MAX_EXTRACTED_CHARS:
                 break
             if child.tag == qn("w:p"):
-                pending = [
-                    "".join(
-                        node.text or "" for node in child.iter(qn("w:t"))
-                    ).strip()
-                ]
-            elif child.tag == qn("w:tbl"):
+                pending = [_docx_paragraph_text(child, qn)]
+            else:
                 pending = []
-                for row in child.iter(qn("w:tr")):
-                    cells = [
-                        "".join(
-                            node.text or "" for node in cell.iter(qn("w:t"))
-                        ).strip()
-                        for cell in row.iter(qn("w:tc"))
-                    ]
-                    cells = [cell for cell in cells if cell]
+                for row in child.findall(qn("w:tr")):
+                    cells: list[str] = []
+                    for cell in row.findall(qn("w:tc")):
+                        paragraphs = [
+                            text
+                            for p in cell.findall(qn("w:p"))
+                            if (text := _docx_paragraph_text(p, qn))
+                        ]
+                        cell_text = " ".join(paragraphs) if paragraphs else _docx_paragraph_text(cell, qn)
+                        if cell_text:
+                            cells.append(cell_text)
                     if cells:
                         pending.append(" | ".join(cells))
-            else:
-                continue
             for line in pending:
                 if not line or chars >= _MAX_EXTRACTED_CHARS:
                     continue
@@ -567,13 +650,19 @@ def _parse_csv(data: bytes, charset: str | None = None) -> _ExtractionResult:
         reader = csv.reader(io.StringIO(text))
         rows: list[str] = []
         chars = 0
-        for row in reader:
-            if row:
-                line = " | ".join(row)
-                rows.append(line)
-                chars += len(line) + 1
-                if chars >= _MAX_EXTRACTED_CHARS:
-                    break
+        try:
+            for row in reader:
+                if row:
+                    line = " | ".join(row)
+                    rows.append(line)
+                    chars += len(line) + 1
+                    if chars >= _MAX_EXTRACTED_CHARS:
+                        break
+        except csv.Error:
+            # A field past the reader's size limit, often an unclosed quote
+            # that runs on to the end of the file, stops the parse; the file
+            # is read as plain text so its rows still reach extraction.
+            return _parse_plaintext(data, charset)
         text = _cap_text("\n".join(rows))
         if not text:
             raise _ParseError("non_text_content", "Empty CSV")
@@ -607,36 +696,58 @@ def _parse_html(html: str) -> lxml.html.HtmlElement | None:
 def _first_meta_content(
     metas: list[lxml.html.HtmlElement], attribute: str, value: str
 ) -> str | None:
+    target = value.lower()
     for meta in metas:
-        if meta.get(attribute) == value:
-            return meta.get("content")
+        if (meta.get(attribute) or "").strip().lower() == target:
+            content = (meta.get("content") or "").strip()
+            if content:
+                return content
     return None
 
 
-def _extract_links(html: str, base_url: str) -> list[PageLink]:
+def _extract_links(
+    html: str, base_url: str, document: lxml.html.HtmlElement | None = None
+) -> list[PageLink]:
     """Outbound links with their anchor text, links to other hosts first.
 
     Links to other hosts are where a page cites its sources, so they lead;
     site chrome is dropped before the scan so menus do not fill the list.
     """
-    document = _parse_html(html)
-    if document is None:
+    doc = document if document is not None else _parse_html(html)
+    if doc is None:
         return []
-    for tag in document.xpath("//nav|//header|//footer|//aside|//script|//style"):
+    for tag in doc.xpath("//nav|//header|//footer|//aside|//script|//style"):
         tag.drop_tree()
-    base_host = (urlsplit(base_url).hostname or "").removeprefix("www.")
+    try:
+        base_host = (urlsplit(base_url).hostname or "").lower().rstrip(".").removeprefix("www.")
+        resolve_from = base_url
+    except ValueError:
+        base_host = ""
+        resolve_from = ""
+    # A <base href> sets what relative links resolve against, as a browser
+    # reads them; the page's own host still decides which links are internal.
+    base = doc.find(".//base[@href]")
+    if base is not None:
+        try:
+            declared = urljoin(base_url, (base.get("href") or "").strip())
+        except ValueError:
+            declared = ""
+        if declared.lower().startswith(("http://", "https://")):
+            resolve_from = declared
     external: list[PageLink] = []
     internal: list[PageLink] = []
     seen = {base_url}
-    for anchor in document.iter("a"):
+    for anchor in doc.iter("a"):
         href = anchor.get("href")
         if not href:
             continue
         try:
-            url = urljoin(base_url, href.strip()).split("#", 1)[0]
+            url = urljoin(resolve_from, href.strip()).split("#", 1)[0]
             if not url.lower().startswith(("http://", "https://")) or url in seen:
                 continue
-            host = (urlsplit(url).hostname or "").removeprefix("www.")
+            host = (urlsplit(url).hostname or "").lower().rstrip(".").removeprefix("www.")
+            if not host:
+                continue
         except ValueError:
             continue
         text = " ".join(anchor.text_content().split())
@@ -648,37 +759,67 @@ def _extract_links(html: str, base_url: str) -> list[PageLink]:
     return (external + internal)[:_MAX_PAGE_LINKS]
 
 
-def _extract_published_at(html: str) -> str | None:
-    document = _parse_html(html)
-    if document is None:
+_JSONLD_DATE_KEYS = ("datePublished", "dateCreated", "dateModified", "uploadDate")
+
+
+def _jsonld_date(data: Any, key: str) -> str | None:
+    if isinstance(data, dict):
+        pub = data.get(key)
+        if isinstance(pub, str) and pub.strip():
+            return pub.strip()
+        graph = data.get("@graph")
+        if isinstance(graph, list):
+            return _jsonld_date(graph, key)
+    elif isinstance(data, list):
+        for item in data:
+            found = _jsonld_date(item, key)
+            if found:
+                return found
+    return None
+
+
+def _extract_published_at(
+    html: str, document: lxml.html.HtmlElement | None = None
+) -> str | None:
+    doc = document if document is not None else _parse_html(html)
+    if doc is None:
         return None
-    metas = list(document.iter("meta"))
+    metas = list(doc.iter("meta"))
 
     og_time = _first_meta_content(metas, "property", "article:published_time")
     if og_time:
-        return og_time.strip()
+        return og_time
 
-    for script in document.iter("script"):
-        if (script.get("type") or "").lower() != "application/ld+json":
+    jsonld: list[Any] = []
+    for script in doc.iter("script"):
+        media_type = (script.get("type") or "").split(";", 1)[0].strip().lower()
+        if media_type != "application/ld+json":
             continue
         try:
-            data = json.loads(script.text or "")
+            jsonld.append(json.loads(script.text or ""))
         except (json.JSONDecodeError, TypeError):
             continue
-        if isinstance(data, dict):
-            for key in ("datePublished", "dateCreated", "dateModified", "uploadDate"):
-                pub = data.get(key)
-                if pub:
-                    return str(pub).strip()
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    for key in ("datePublished", "dateCreated", "dateModified", "uploadDate"):
-                        pub = item.get(key)
-                        if pub:
-                            return str(pub).strip()
+    # The first node that carries a date can be the page's WebPage or an
+    # embedded video, so every node is searched for the publication date
+    # before any is taken for a modified or upload date.
+    for key in _JSONLD_DATE_KEYS:
+        found = _jsonld_date(jsonld, key)
+        if found:
+            return found
+
+    # Microdata marks the publication date on a meta or time element; the
+    # first <time> below may be a clock in the site header.
+    for node in doc.xpath("//*[@itemprop]"):
+        if (node.get("itemprop") or "").strip().lower() == "datepublished":
+            stamp = (node.get("content") or node.get("datetime") or "").strip()
+            if stamp:
+                return stamp
 
     meta_names = (
+        # The Open Graph tag under name= instead of property=, and the
+        # Highwire tag that journal pages carry.
+        "article:published_time",
+        "citation_publication_date",
         "date",
         "pubdate",
         "dc.date",
@@ -693,12 +834,12 @@ def _extract_published_at(html: str) -> str | None:
     for meta_name in meta_names:
         content = _first_meta_content(metas, "name", meta_name)
         if content:
-            return content.strip()
+            return content
 
-    for time_tag in document.iter("time"):
-        stamp = time_tag.get("datetime")
-        if stamp and stamp.strip():
-            return stamp.strip()
+    for time_tag in doc.iter("time"):
+        stamp = (time_tag.get("datetime") or "").strip()
+        if stamp:
+            return stamp
 
     return None
 
@@ -707,10 +848,9 @@ def _detect_fetch_error(html: str | None, text: str) -> str | None:
     if html:
         word_count = len(text.split())
         if word_count < 80:
-            html_lower = html.lower()
-            if any(p.search(html_lower) for p in _CAPTCHA_PATTERNS):
+            if any(p.search(html) for p in _CAPTCHA_PATTERNS):
                 return "captcha"
-            if any(p.search(html_lower) for p in _PAYWALL_PATTERNS):
+            if any(p.search(html) for p in _PAYWALL_PATTERNS):
                 return "paywall"
 
         if len(html) > 8000 and word_count < 40:
@@ -732,60 +872,58 @@ def _error_for_status(status: int | None) -> str:
         return "blocked_403"
     if status == 401:
         return "login_required"
-    if status == 404:
-        return "scrape_failed"
-    if status == 410:
-        return "scrape_failed"
-    if status is not None and status >= 500:
-        return "scrape_failed"
     return "scrape_failed"
 
 
+_EXT_FORMATS: tuple[tuple[str, str], ...] = (
+    (".pdf", "pdf"),
+    (".docx", "docx"),
+    (".xlsx", "xlsx"),
+    (".csv", "csv"),
+    (".txt", "txt"),
+    (".md", "md"),
+)
+
+
 def _guess_format(url: str, content_type: str) -> str:
-    ct = content_type.lower()
+    ct = content_type.split(";", 1)[0].strip().lower()
+    path = urlsplit(url).path.lower()
     if "html" in ct or "xhtml" in ct:
         return "html"
     if "pdf" in ct:
         return "pdf"
-    if "wordprocessingml.document" in ct or "msword" in ct:
+    if "wordprocessingml.document" in ct:
         return "docx"
-    if "spreadsheetml.sheet" in ct or "excel" in ct:
+    if "spreadsheetml.sheet" in ct:
         return "xlsx"
     if "csv" in ct:
         return "csv"
-    if "text/plain" in ct:
-        return "txt"
     if "text/markdown" in ct or "text/x-markdown" in ct:
         return "md"
-
-    path = urlsplit(url).path.lower()
-    if path.endswith(".pdf"):
-        return "pdf"
-    if path.endswith(".docx"):
-        return "docx"
-    if path.endswith(".xlsx"):
-        return "xlsx"
-    if path.endswith(".csv"):
-        return "csv"
-    if path.endswith(".txt"):
+    if ct == "text/plain":
+        if path.endswith(".csv"):
+            return "csv"
+        if path.endswith(".md"):
+            return "md"
         return "txt"
-    if path.endswith(".md"):
-        return "md"
 
-    if ct.startswith("text/"):
-        return "html"
+    for suffix, fmt in _EXT_FORMATS:
+        if path.endswith(suffix):
+            return fmt
 
-    if not ct:
+    if ct.startswith("text/") or not ct:
         return "html"
 
     return ""
 
 
-def _extract_site_name(html: str) -> str | None:
-    document = _parse_html(html)
-    if document is None:
+def _extract_site_name(
+    html: str, document: lxml.html.HtmlElement | None = None
+) -> str | None:
+    doc = document if document is not None else _parse_html(html)
+    if doc is None:
         return None
-    content = _first_meta_content(list(document.iter("meta")), "property", "og:site_name")
+    content = _first_meta_content(list(doc.iter("meta")), "property", "og:site_name")
     cleaned = " ".join(content.split()) if content else ""
     return cleaned[:160] or None
 

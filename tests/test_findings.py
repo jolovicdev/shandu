@@ -240,3 +240,77 @@ def test_findings_unicode_merge_and_www_domain_dedup() -> None:
     matrix = coverage_matrix(brief, [ev1, ev2])
     assert matrix[0].credible_sources == 1
     assert matrix[0].strength == "moderate"
+
+
+def test_build_findings_does_not_merge_conflicting_numbers_or_negations() -> None:
+    findings = build_findings(
+        [
+            _record(
+                "e1",
+                "a.org",
+                0.9,
+                Claim(statement="Drug X reduced mortality by 15% in 2024", quote="q1"),
+                Claim(statement="Model A improves latency on long prompts", quote="q2"),
+            ),
+            _record(
+                "e2",
+                "b.org",
+                0.9,
+                Claim(statement="Drug X reduced mortality by 35% in 2024", quote="q3"),
+                Claim(statement="Model A does not improve latency on long prompts", quote="q4"),
+            ),
+        ]
+    )
+
+    assert len(findings) == 4
+
+
+def test_a_negation_with_a_typographic_apostrophe_keeps_claims_apart() -> None:
+    # Model output and quoted web text often write "doesn\u2019t" (U+2019).
+    stated = "The new reporting rule {} apply to small firms with fewer than fifty staff in every EU member state"
+    findings = build_findings(
+        [
+            _record("e1", "a.org", 0.9, Claim(statement=stated.format("does"), quote="q1")),
+            _record("e2", "b.org", 0.9, Claim(statement=stated.format("doesn\u2019t"), quote="q2")),
+        ]
+    )
+
+    assert [finding.evidence_ids for finding in findings] == [["e1"], ["e2"]]
+
+
+def test_coverage_counts_one_organizations_subdomains_as_one_site() -> None:
+    # ARCH.md: strong takes credible pages from two or more independent sites.
+    def support(*hosts: str) -> tuple[str, int]:
+        brief = ResearchBrief(scope="s", sub_questions=["q1"])
+        evidence = [
+            _record(f"e{n}", host, 0.9, Claim(statement=f"claim {n}", quote="x", sub_question=1))
+            for n, host in enumerate(hosts)
+        ]
+        item = coverage_matrix(brief, evidence)[0]
+        return item.strength, item.credible_sources
+
+    assert support("pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov") == ("moderate", 1)
+    assert support("en.wikipedia.org", "en.m.wikipedia.org") == ("moderate", 1)
+    assert support("bbc.co.uk", "news.bbc.co.uk") == ("moderate", 1)
+    assert support("bbc.co.uk.", "news.bbc.co.uk.") == ("moderate", 1)
+    assert support("docs.example.com.", "example.com") == ("moderate", 1)
+    assert support("www.nature.com", "nature.com") == ("moderate", 1)
+    # Different sites, including two on one hosting platform, stay apart.
+    assert support("bbc.co.uk", "theguardian.co.uk") == ("strong", 2)
+    assert support("alice.github.io", "bob.github.io") == ("strong", 2)
+    assert support("nature.com", "science.org") == ("strong", 2)
+
+
+def test_verified_claims_measure_quotes_without_spaces_in_characters() -> None:
+    # Chinese, Japanese, and Thai put no spaces between words, so a whole
+    # sentence would count as one word and every quote would be rejected.
+    page = "研究人员发现，该模型在长文本任务上的延迟降低了百分之三十。\n短句。"
+    claims = [
+        Claim(statement="Latency fell 30%", quote="该模型在长文本任务上的延迟降低了百分之三十", sub_question=1),
+        Claim(statement="Too short", quote="短句", sub_question=1),
+        Claim(statement="Not in the page", quote="该模型的吞吐量提高了一倍以上", sub_question=1),
+    ]
+
+    kept = verified_claims(claims, page, sub_question_count=1)
+
+    assert [claim.statement for claim in kept] == ["Latency fell 30%"]

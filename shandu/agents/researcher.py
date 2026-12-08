@@ -12,14 +12,13 @@ from blackgeorge.tools import Tool, tool
 from ..contracts import EvidenceRecord, ResearchBrief, ResearchRequest, SubagentTask
 from ..interfaces import SearchServiceLike, SearchSubagentLike
 from ..prompts import researcher_instructions, researcher_job
-from ..runtime.calls import ProviderRejectedError, researcher_call
+from ..runtime.calls import ProviderRejectedError, report_failure_reason, researcher_call
 from ..runtime.costing import collect_llm_usage
 from ..runtime.roles import role_model
 from .search_subagent import (
     SearchSubagent,
     SearchTraceCallback,
     _dated_before,
-    _report_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +69,8 @@ class ResearcherAgent(SearchSubagent):
         provider_error: ProviderRejectedError | None = None
 
         async def run_search(service: SearchServiceLike, query: str, source: str) -> str:
+            if provider_error is not None:
+                return "Provider rejected the model call. Stop calling tools."
             if budget["searches"] <= 0:
                 return _SEARCHES_SPENT.format(**budget) if budget["reads"] > 0 else _BUDGET_SPENT
             budget["searches"] -= 1
@@ -189,16 +190,20 @@ class ResearcherAgent(SearchSubagent):
                 },
             )
             if page is None or page.fetch_error is not None:
+                claimed.discard(canonical)
                 reply = f"Could not read the page ({page.fetch_error if page else 'scrape_failed'})."
             elif out_of_scope:
+                claimed.discard(canonical)
                 reply = "Redirected outside the allowed domains; choose another source."
             elif already_read:
+                claimed.discard(canonical)
                 reply = replies.get(
                     final_canonical,
                     "Already read in this run; its evidence reaches the report. "
                     "Choose another source.",
                 )
             elif too_old:
+                claimed.discard(canonical)
                 reply = "The page is dated before the research cutoff; choose another source."
             else:
                 claimed.add(final_canonical)
@@ -212,8 +217,14 @@ class ResearcherAgent(SearchSubagent):
                         task, page, hit_info, progress_callback, brief
                     )
                 except ProviderRejectedError as exc:
+                    claimed.discard(canonical)
+                    claimed.discard(final_canonical)
                     provider_error = exc
                     return "Provider rejected the model call. Stop calling tools."
+                except BaseException:
+                    claimed.discard(canonical)
+                    claimed.discard(final_canonical)
+                    raise
                 evidence.append(record)
                 reply = json.dumps(
                     {
@@ -280,13 +291,13 @@ class ResearcherAgent(SearchSubagent):
             if report.status == "completed" and isinstance(content, str) and content.strip():
                 memo = content.strip()
             else:
-                failure = _report_reason(report)
+                failure = report_failure_reason(report)
                 logger.warning("Researcher did not finish %s: %s", task.task_id, failure)
         except ProviderRejectedError:
             raise
         except TimeoutError:
             if provider_error is not None:
-                raise provider_error
+                raise provider_error from None
             failure = "researcher loop timed out"
             logger.warning("Researcher loop timed out on %s", task.task_id)
         except Exception as exc:

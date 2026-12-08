@@ -90,6 +90,39 @@ def test_clean_prompt_names_the_stored_run_count(tmp_path, monkeypatch) -> None:
     assert report.exists()
 
 
+def _storage_holding_the_config(tmp_path, monkeypatch):
+    # Storage set to ~/.shandu puts the caches beside the saved settings.
+    target, report = _storage_with_one_run(tmp_path)
+    saved = target / "config.json"
+    saved.write_text('{"api": {"api_key": "sk-kept"}}', encoding="utf-8")
+    monkeypatch.setattr(config, "_path", saved)
+    return target, report, saved
+
+
+def test_clean_keeps_the_config_file_in_the_storage_dir(tmp_path, monkeypatch) -> None:
+    target, report, saved = _storage_holding_the_config(tmp_path, monkeypatch)
+
+    result = _run_clean(monkeypatch, str(target), str(tmp_path / "home"))
+
+    assert result.exit_code == 0
+    assert not (target / "memory.db").exists()
+    assert saved.read_text(encoding="utf-8") == '{"api": {"api_key": "sk-kept"}}'
+    assert report.exists()
+
+
+def test_clean_all_refuses_a_storage_dir_that_holds_the_config_file(
+    tmp_path, monkeypatch
+) -> None:
+    target, report, saved = _storage_holding_the_config(tmp_path, monkeypatch)
+
+    result = _run_clean(monkeypatch, str(target), str(tmp_path / "home"), "--all")
+
+    assert result.exit_code == 1
+    assert "config.json" in result.output
+    assert saved.exists()
+    assert report.exists()
+
+
 def test_storage_dir_resolves_absolute_at_load(tmp_path, monkeypatch) -> None:
     import os
 

@@ -21,7 +21,6 @@ _HEADERS = {
     "User-Agent": _USER_AGENTS[0],
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.5",
-    "Accept-Encoding": "gzip, deflate, br",
     "DNT": "1",
     "Upgrade-Insecure-Requests": "1",
     "Sec-Fetch-Dest": "document",
@@ -63,6 +62,7 @@ _ERROR_PAGE_MAX_WORDS = 300
 
 _CAPTCHA_PATTERNS = [
     re.compile(r'g-recaptcha', re.IGNORECASE),
+    re.compile(r'checking your browser|cookies must be enabled', re.IGNORECASE),
     re.compile(r'cf-turnstile', re.IGNORECASE),
     re.compile(r'hCaptcha', re.IGNORECASE),
     re.compile(r'class=["\'][^"\']*captcha', re.IGNORECASE),

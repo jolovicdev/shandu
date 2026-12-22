@@ -6,6 +6,7 @@ import socket
 import pytest
 from aiohttp import web
 from aiohttp.resolver import DefaultResolver
+from scrape_fakes import FakeResponse, FakeSession
 
 from shandu.services.scrape.service import (
     _PublicAddressConnector,
@@ -42,6 +43,7 @@ def test_direct_private_url_yields_fetch_error_without_request() -> None:
         try:
             service = ScrapeService()
             page = await service.scrape(f"http://127.0.0.1:{port}/")
+            await service.aclose()
             return page, len(counter)
         finally:
             await runner.cleanup()
@@ -60,6 +62,7 @@ def test_resolver_double_for_public_name_yields_fetch_error_without_request(
         service = ScrapeService()
         try:
             page = await service.scrape(f"http://public.example:{port}/")
+            await service.aclose()
             return page, len(counter)
         finally:
             await runner.cleanup()
@@ -83,34 +86,12 @@ def test_resolver_double_for_public_name_yields_fetch_error_without_request(
     assert count == 0
 
 
-class _RedirectSession:
-    def __init__(self) -> None:
-        self.requested: list[str] = []
-
-    def get(self, url, **kwargs):
-        del kwargs
-        self.requested.append(url)
-        session = self
-
-        class FakeResponse:
-            url = "https://public.example/start"
-            headers = {"location": "http://127.0.0.1:9/private"}
-            status = 302
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return None
-
-        del session
-        return FakeResponse()
-
-
 def test_public_to_private_redirect_yields_fetch_error_without_second_request() -> None:
     async def run():
         service = ScrapeService()
-        session = _RedirectSession()
+        session = FakeSession(
+            lambda url: FakeResponse(status=302, headers={"location": "http://127.0.0.1:9/private"})
+        )
         page = await service.scrape("https://public.example/start", session=session)
         return page, session.requested
 

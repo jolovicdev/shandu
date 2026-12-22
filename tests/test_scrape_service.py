@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 
-from shandu.services.scrape import ScrapeService, ScrapedPage
-from shandu.services.scrape.extraction import _extract_html
+from scrape_fakes import FakeResponse, FakeSession
+
+from shandu.services.per_loop import LoopSession
+from shandu.services.scrape import ScrapedPage, ScrapeService
+from shandu.services.scrape.article import _extract_html
 from shandu.services.scrape.models import _FetchResult
-from shandu.services.scrape.service import _canonicalize_url
+from shandu.services.scrape.service import canonicalize_url
+from shandu.services.scrape.text import _decode_text_bytes
 
 
 def test_scrape_service_canonicalizes_urls() -> None:
-    canonical = _canonicalize_url("https://example.com/path?a=1#section")
+    canonical = canonicalize_url("https://example.com/path?a=1#section")
     assert canonical == "https://example.com/path?a=1"
 
 
@@ -37,13 +41,11 @@ def test_scrape_service_extracts_main_content_and_drops_noise() -> None:
     assert "header nav" not in result.text
 
 
-def test_safe_decode_falls_back_on_unknown_charset() -> None:
-    from shandu.services.scrape.service import _safe_decode
-
+def test_html_decoding_falls_back_on_unknown_charset() -> None:
     data = b"<html><body>ok</body></html>"
-    assert _safe_decode(data, "utf-8") == "<html><body>ok</body></html>"
-    assert _safe_decode(data, "utf8mb4") == "<html><body>ok</body></html>"
-    assert _safe_decode(data, None) == "<html><body>ok</body></html>"
+    for charset in ("utf-8", "utf8mb4", None):
+        decoded = _decode_text_bytes(data, charset, inspect_html_meta=True)
+        assert decoded == "<html><body>ok</body></html>"
 
 
 def test_arxiv_abstract_url_fetches_the_pdf() -> None:
@@ -71,67 +73,28 @@ def test_arxiv_abstract_url_fetches_the_pdf() -> None:
     ]
 
 
-def test_scrape_many_reuses_one_session() -> None:
+def test_scrapes_share_one_session_and_leave_a_callers_session_open() -> None:
     service = ScrapeService()
-    created: list[object] = []
-    used: list[object] = []
+    created: list[FakeSession] = []
 
-    class FakeSession:
-        closed = False
+    def new_session() -> FakeSession:
+        created.append(FakeSession(lambda url: FakeResponse(status=404)))
+        return created[-1]
 
-        async def close(self) -> None:
-            self.closed = True
-
-    async def fake_get_session() -> object:
-        session = FakeSession()
-        created.append(session)
-        return session
-
-    async def fake_scrape(url: str, session: object = None) -> ScrapedPage:
-        used.append(session)
-        return ScrapedPage(requested_url=url, url=url, title=url, text="t", domain="d")
-
-    service._get_session = fake_get_session  # type: ignore[assignment]
-    service.scrape = fake_scrape  # type: ignore[assignment]
+    service._session = LoopSession(new_session)
+    callers = FakeSession(lambda url: FakeResponse(status=404))
 
     async def run() -> None:
-        await service.scrape_many(["https://example.com/1"])
-        await service.scrape_many(["https://example.com/2"])
+        await service.scrape_many(["https://example.com/1", "https://example.com/2"])
+        await service.scrape("https://example.com/3")
+        await service.scrape("https://example.com/4", session=callers)
+        await service.aclose()
 
     asyncio.run(run())
     assert len(created) == 1
-    assert used[0] is used[1]
-
-
-def test_scrape_does_not_close_caller_session() -> None:
-    service = ScrapeService()
-
-    class FakeSession:
-        closed = False
-
-        async def close(self) -> None:
-            self.closed = True
-
-        def get(self, *args, **kwargs):
-            class FakeResponse:
-                url = "https://example.com/"
-                headers = {"content-type": "text/html"}
-                status = 200
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, *args):
-                    pass
-
-                async def text(self, errors=None):
-                    return "<html><body><p>enough words here to pass the content filter easily</p></body></html>"
-
-            return FakeResponse()
-
-    session = FakeSession()
-    asyncio.run(service.scrape("https://example.com", session=session))
-    assert session.closed is False
+    assert len(created[0].requested) == 3
+    assert created[0].closed is True
+    assert callers.closed is False
 
 
 def test_cancelling_one_scraper_leaves_the_shared_fetch_to_the_others() -> None:
@@ -224,35 +187,18 @@ def test_one_scrape_service_serves_one_event_loop_after_another() -> None:
     # loops; the concurrency limits must hold in the second one too.
     service = ScrapeService()
     body = " ".join(["informative content sentence"] * 60)
+    html = f"<html><head><title>T</title></head><body><p>{body}</p></body></html>"
 
-    class FakeResponse:
-        status = 200
-        headers = {"content-type": "text/html"}
-        charset = "utf-8"
-
-        def __init__(self, url: str) -> None:
-            self.url = url
-
+    class SlowResponse(FakeResponse):
         async def __aenter__(self):
             await asyncio.sleep(0.01)
             return self
 
-        async def __aexit__(self, *args):
-            return None
-
-        async def read(self) -> bytes:
-            return f"<html><head><title>T</title></head><body><p>{body}</p></body></html>".encode()
-
-    class FakeSession:
-        closed = False
-
-        def get(self, url, **kwargs):
-            return FakeResponse(url)
-
     async def batch(tag: str) -> list[str | None]:
         # More distinct hosts than the global limit, so its slots run out.
         urls = [f"https://site-{tag}-{index}.example/" for index in range(30)]
-        pages = await asyncio.gather(*(service.scrape(url, session=FakeSession()) for url in urls))
+        session = FakeSession(lambda url: SlowResponse(html, url=url))
+        pages = await asyncio.gather(*(service.scrape(url, session=session) for url in urls))
         return [page.fetch_error for page in pages]
 
     assert asyncio.run(batch("a")) == [None] * 30
@@ -291,32 +237,23 @@ def test_retry_after_non_finite_bad_ports_empty_batch_and_loop_switch_session_cl
     assert canonicalize_url("https://example.com:443/path") == "https://example.com:443/path"
 
     service = ScrapeService()
-    created: list[object] = []
+    created: list[FakeSession] = []
 
-    class FakeSession:
-        def __init__(self) -> None:
-            self.closed = False
+    def new_session() -> FakeSession:
+        created.append(FakeSession(lambda url: FakeResponse()))
+        return created[-1]
 
-        async def close(self) -> None:
-            self.closed = True
-
-    async def fake_get_session() -> object:
-        s = FakeSession()
-        created.append(s)
-        return s
-
-    service._get_session = fake_get_session  # type: ignore[assignment]
+    service._session = LoopSession(new_session)
 
     # Empty scrape_many batch does not allocate a session.
     assert asyncio.run(service.scrape_many([])) == ([], 0)
     assert created == []
 
     # Switching event loops closes the previous session.
-    s1 = asyncio.run(service._shared_session())
+    s1 = asyncio.run(service._session.get())
     assert s1.closed is False
-    s2 = asyncio.run(service._shared_session())
+    s2 = asyncio.run(service._session.get())
     assert s1.closed is True
     assert s2 is not s1 and s2.closed is False
     asyncio.run(service.aclose())
     assert s2.closed is True
-

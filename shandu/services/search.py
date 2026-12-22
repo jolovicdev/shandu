@@ -1,19 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import logging
 import os
 import time
 from collections import OrderedDict
 from collections.abc import Collection, Mapping
-from types import ModuleType
-from typing import Any, Protocol, cast
+from typing import Any
 from urllib.parse import urlparse
 
-from pydantic import BaseModel
+from ddgs import DDGS
+from pydantic import BaseModel, field_validator
 
 from ..config import config
+from .per_loop import PerLoop
+from .normalize import iso_date, normalize_host, printable
 from .search_apis import API_ENV, ApiSearchClient
 
 logger = logging.getLogger(__name__)
@@ -43,55 +44,29 @@ class SearchHit(BaseModel):
     snippet: str
     published_at: str | None = None
 
+    @field_validator("title", "snippet")
+    @classmethod
+    def _printable(cls, text: str) -> str:
+        return printable(text)
 
-def _host_matches(url: str, domains: Collection[str]) -> bool:
+    @field_validator("published_at", mode="before")
+    @classmethod
+    def _iso_dates_only(cls, value: object) -> str | None:
+        return iso_date(value)
+
+
+def host_matches(url: str, domains: Collection[str]) -> bool:
+    """Whether the URL's host is one of ``domains`` or a subdomain of one."""
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = normalize_host(urlparse(url).hostname or "")
     except ValueError:
         return False
-    # A trailing dot names the same host, and sites are given in punycode,
-    # so a Unicode host is compared in that form; otherwise either spelling
-    # would slip past --exclude-domain.
-    host = host.rstrip(".")
-    if not host.isascii():
-        try:
-            host = host.encode("idna").decode("ascii").rstrip(".")
-        except UnicodeError:
-            pass
-    host = host.removeprefix("www.")
     return any(host == domain or host.endswith(f".{domain}") for domain in domains)
-
-
-class _DDGSClient(Protocol):
-    def text(
-        self,
-        *,
-        query: str,
-        region: str,
-        safesearch: str,
-        max_results: int,
-        backend: str,
-    ) -> list[Mapping[str, Any]]: ...
-
-
-class _DDGSFactory(Protocol):
-    def __call__(self, *, timeout: int) -> _DDGSClient: ...
-
-
-def _resolve_ddgs() -> _DDGSFactory | None:
-    try:
-        module: ModuleType = importlib.import_module("ddgs")
-    except Exception:
-        return None
-    cls = getattr(module, "DDGS", None)
-    if callable(cls):
-        return cast(_DDGSFactory, cls)
-    return None
 
 
 class SearchService:
     def __init__(self) -> None:
-        self._ddgs = _resolve_ddgs()
+        self._ddgs = DDGS
         self._api: ApiSearchClient | None = None
         backend = str(config.get("search", "backend", "ddgs"))
         if backend in API_ENV:
@@ -107,8 +82,7 @@ class SearchService:
         self._cache: OrderedDict[str, tuple[float, list[SearchHit]]] = OrderedDict()
         self._cache_ttl = 300.0
         self._inflight: dict[str, asyncio.Task[list[SearchHit]]] = {}
-        self._search_semaphore: asyncio.Semaphore | None = None
-        self._search_semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore = PerLoop(lambda: asyncio.Semaphore(_SEARCH_CONCURRENCY))
         self.last_error: str | None = None
         self._errors: OrderedDict[str, str] = OrderedDict()
 
@@ -146,10 +120,6 @@ class SearchService:
 
     async def search(self, query: str, max_results: int) -> list[SearchHit]:
         key = self._cache_key(query, max_results)
-        if self._ddgs is None and self._api is None:
-            self._set_error(key, "No search backend available")
-            return []
-
         cached = self._get_cached(key)
         if cached is not None:
             return cached
@@ -169,23 +139,13 @@ class SearchService:
         # other callers wait on running.
         return await asyncio.shield(task)
 
-    def _loop_semaphore(self) -> asyncio.Semaphore:
-        # A semaphore belongs to the first loop that waits on it, and an
-        # engine awaited under asyncio.run twice searches from a second loop,
-        # so each loop gets its own.
-        loop = asyncio.get_running_loop()
-        if self._search_semaphore is None or self._search_semaphore_loop is not loop:
-            self._search_semaphore = asyncio.Semaphore(_SEARCH_CONCURRENCY)
-            self._search_semaphore_loop = loop
-        return self._search_semaphore
-
     async def _do_search(self, key: str, query: str, max_results: int) -> list[SearchHit]:
         self._errors.pop(key, None)
-        async with self._loop_semaphore():
+        async with self._semaphore.get():
             raw, backend_errors = await self._try_backends(query, max_results)
         if not raw and backend_errors:
             await asyncio.sleep(_SEARCH_RETRY_DELAY_SECONDS)
-            async with self._loop_semaphore():
+            async with self._semaphore.get():
                 raw, backend_errors = await self._try_backends(query, max_results)
         if not raw:
             attempted = 1 if self._api is not None else len(_TEXT_BACKENDS)
@@ -204,14 +164,13 @@ class SearchService:
             if not url or url in seen:
                 continue
             seen.add(url)
-            published_at = entry.get("published_at")
             hits.append(
                 SearchHit(
                     query=query,
                     url=url,
                     title=str(entry.get("title") or url).strip(),
                     snippet=str(entry.get("body") or "").strip(),
-                    published_at=str(published_at) if published_at else None,
+                    published_at=entry.get("published_at"),
                 )
             )
             if len(hits) >= max_results:
@@ -230,7 +189,8 @@ class SearchService:
                 logger.warning(
                     "Search backend %s failed: %s", self._api.provider, str(exc)[:200]
                 )
-                return None, [f"{self._api.provider}: {exc}"]
+                # A timeout has no message of its own.
+                return None, [f"{self._api.provider}: {str(exc) or type(exc).__name__}"]
         raw: list[Mapping[str, Any]] | None = None
         backend_errors: list[str] = []
         for backend in _TEXT_BACKENDS:
@@ -258,8 +218,6 @@ class SearchService:
         max_results: int,
         backend: str,
     ) -> list[Mapping[str, Any]]:
-        if self._ddgs is None:
-            return []
         client = self._ddgs(timeout=12)
         return list(
             client.text(

@@ -3,24 +3,21 @@ from __future__ import annotations
 import asyncio
 import time
 
+from ..per_loop import PerLoop
+
 
 class _DomainScheduler:
     def __init__(self, max_concurrent_per_domain: int = 2, base_delay: float = 0.5) -> None:
         self._max_concurrent = max(1, max_concurrent_per_domain)
         self._base_delay = base_delay
-        self._semaphores: dict[str, asyncio.Semaphore] = {}
-        self._semaphores_loop: asyncio.AbstractEventLoop | None = None
+        self._semaphores: PerLoop[dict[str, asyncio.Semaphore]] = PerLoop(dict)
         self._last_fetch: dict[str, float] = {}
         self._backoff: dict[str, float] = {}
 
     async def acquire(self, domain: str) -> None:
-        # A semaphore belongs to the first loop that waits on it, so a new
-        # loop starts with its own; spacing and backoff carry over.
-        loop = asyncio.get_running_loop()
-        if self._semaphores_loop is not loop:
-            self._semaphores = {}
-            self._semaphores_loop = loop
-        sem = self._semaphores.setdefault(domain, asyncio.Semaphore(self._max_concurrent))
+        sem = self._semaphores.get().setdefault(
+            domain, asyncio.Semaphore(self._max_concurrent)
+        )
         await sem.acquire()
         previous = self._last_fetch.get(domain)
         fire_at: float | None = None
@@ -53,7 +50,7 @@ class _DomainScheduler:
         now = time.monotonic()
         last = self._last_fetch.get(domain)
         self._last_fetch[domain] = now if last is None else max(last, now)
-        sem = self._semaphores.get(domain)
+        sem = self._semaphores.get().get(domain)
         if sem:
             sem.release()
 

@@ -13,7 +13,9 @@ from typing import Any
 
 import aiohttp
 
-from .search import SearchHit, _host_matches
+from .per_loop import LoopSession, PerLoop
+from .normalize import normalize_host
+from .search import SearchHit, host_matches
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,8 @@ _RATE_LIMITED_RETRY_SECONDS = 2.0
 # spent (keyless OpenAlex allows about 100 searches a day), so the provider
 # sits out the wait instead of failing every query until then.
 _SPENT_RATE_LIMIT_SECONDS = 60
+# Otherwise every query of a run waits out the full timeout on a stalled provider.
+_TIMED_OUT_REST_SECONDS = 60
 _ERROR_CACHE_MAX = 256
 _ARXIV_LUCENE_SPECIAL = re.compile(r'[:"()]+')
 
@@ -66,19 +70,11 @@ class _Throttle:
 
     def __init__(self, interval: float) -> None:
         self._interval = interval
-        self._lock: asyncio.Lock | None = None
-        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self._lock = PerLoop(asyncio.Lock)
         self._last = 0.0
 
     async def wait(self) -> None:
-        # A lock belongs to the first loop that waits on it, and an engine
-        # awaited under asyncio.run twice searches from a second loop, so each
-        # loop gets its own; the time of the last call carries over.
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        async with self._lock:
+        async with self._lock.get():
             delay = self._last + self._interval - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -141,8 +137,13 @@ class ScholarlySearchService:
     """
 
     def __init__(self) -> None:
-        self._session: aiohttp.ClientSession | None = None
-        self._session_loop: asyncio.AbstractEventLoop | None = None
+        self._session = LoopSession(
+            lambda: aiohttp.ClientSession(
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "shandu (+https://github.com/jolovicdev/shandu)"},
+                trust_env=True,
+            )
+        )
         self._arxiv_throttle = _Throttle(_ARXIV_INTERVAL_SECONDS)
         self._pubmed_throttle = _Throttle(_PUBMED_INTERVAL_SECONDS)
         self._errors: OrderedDict[str, str] = OrderedDict()
@@ -159,16 +160,16 @@ class ScholarlySearchService:
             "pubmed": self._search_pubmed,
         }
         sites = [
-            cleaned
+            host
             for site in _SITE.findall(query)
-            if (cleaned := site.split("/", 1)[0].lower().rstrip(".").removeprefix("www."))
+            if (host := normalize_host(site.split("/", 1)[0]))
         ]
         if sites:
             providers = {
                 name: search
                 for name, search in providers.items()
                 if name not in _INDEX_URLS
-                or any(_host_matches(url, sites) for url in _INDEX_URLS[name])
+                or any(host_matches(url, sites) for url in _INDEX_URLS[name])
             }
         now = time.monotonic()
         resting = {name for name in providers if self._resting_until.get(name, 0.0) > now}
@@ -180,23 +181,32 @@ class ScholarlySearchService:
             return_exceptions=True,
         )
         hit_lists: list[list[SearchHit]] = []
-        failures = [f"{name}: rate limit spent" for name in sorted(resting)]
+        failures = [f"{name}: paused after a rate limit or timeout" for name in sorted(resting)]
         for name, outcome in zip(searching, outcomes):
             if isinstance(outcome, BaseException):
                 if not isinstance(outcome, Exception):
                     raise outcome
-                failures.append(f"{name}: {outcome}")
-                if not isinstance(outcome, _RateLimitSpent):
-                    logger.warning("Scholarly search on %s failed: %s", name, outcome)
-                # Queries in flight when the budget ran out all report it;
-                # one warning covers them.
-                elif self._resting_until.get(name, 0.0) <= time.monotonic():
-                    self._resting_until[name] = time.monotonic() + outcome.seconds
+                # A timeout has no message of its own.
+                reason = str(outcome) or type(outcome).__name__
+                failures.append(f"{name}: {reason}")
+                if isinstance(outcome, _RateLimitSpent):
+                    seconds = outcome.seconds
+                    cause = f"is rate limited for {seconds // 60} minutes"
+                elif isinstance(outcome, TimeoutError):
+                    seconds = _TIMED_OUT_REST_SECONDS
+                    cause = "timed out"
+                else:
+                    logger.warning("Scholarly search on %s failed: %s", name, reason)
+                    continue
+                # Queries in flight together all report it; one warning covers them.
+                failed_at = time.monotonic()
+                until = self._resting_until.get(name, 0.0)
+                self._resting_until[name] = max(until, failed_at + seconds)
+                if until <= failed_at:
                     logger.warning(
-                        "Scholarly search on %s is rate limited for %d minutes and "
-                        "pauses until then; the other indexes continue.",
+                        "Scholarly search on %s %s and pauses; the other indexes continue.",
                         name,
-                        outcome.seconds // 60,
+                        cause,
                     )
             else:
                 hit_lists.append(outcome)
@@ -225,11 +235,7 @@ class ScholarlySearchService:
         return merged[:max_results]
 
     async def aclose(self) -> None:
-        session = self._session
-        self._session = None
-        self._session_loop = None
-        if session is not None and not session.closed:
-            await session.close()
+        await self._session.aclose()
 
     @staticmethod
     def _raise_for_status(response: aiohttp.ClientResponse) -> None:
@@ -247,45 +253,26 @@ class ScholarlySearchService:
         return None
 
     async def _get(self, url: str, params: dict[str, Any]) -> str:
-        loop = asyncio.get_running_loop()
-        if self._session is None or self._session.closed or self._session_loop is not loop:
-            old = self._session
-            self._session = aiohttp.ClientSession(
-                timeout=_TIMEOUT,
-                headers={"User-Agent": "shandu (+https://github.com/jolovicdev/shandu)"},
-            )
-            self._session_loop = loop
-            if old is not None and not old.closed:
-                await old.close()
-        session = self._session
+        session = await self._session.get()
         throttle = self._throttle_for(url)
-        if throttle is not None:
-            await throttle.wait()
-        async with session.get(url, params=params) as response:
-            if response.status != 429:
-                self._raise_for_status(response)
-                return await response.text()
-            retry_after = response.headers.get("Retry-After", "").strip()
-        # A Retry-After given as an HTTP date counts as a short wait; the
-        # providers searched here send seconds.
-        wait_seconds = _RATE_LIMITED_RETRY_SECONDS
-        if retry_after.isdigit():
-            parsed_retry = int(retry_after)
-            if parsed_retry > _SPENT_RATE_LIMIT_SECONDS:
-                raise _RateLimitSpent(parsed_retry)
-            wait_seconds = max(_RATE_LIMITED_RETRY_SECONDS, float(parsed_retry))
-        # One retry covers the short rate-limit bursts these APIs return
-        # under parallel tasks.
-        await asyncio.sleep(wait_seconds)
-        if throttle is not None:
-            await throttle.wait()
-        async with session.get(url, params=params) as response:
-            if response.status == 429:
-                retry_after = response.headers.get("Retry-After", "").strip()
-                if retry_after.isdigit() and int(retry_after) > _SPENT_RATE_LIMIT_SECONDS:
-                    raise _RateLimitSpent(int(retry_after))
-            self._raise_for_status(response)
-            return await response.text()
+        retried = False
+        while True:
+            if throttle is not None:
+                await throttle.wait()
+            async with session.get(url, params=params) as response:
+                # A Retry-After given as an HTTP date counts as a short wait;
+                # the providers searched here send seconds.
+                header = response.headers.get("Retry-After", "").strip()
+                seconds = int(header) if header.isdigit() else 0
+                if response.status == 429 and seconds > _SPENT_RATE_LIMIT_SECONDS:
+                    raise _RateLimitSpent(seconds)
+                if response.status != 429 or retried:
+                    self._raise_for_status(response)
+                    return await response.text()
+            # One retry covers the short rate-limit bursts these APIs return
+            # under parallel tasks.
+            await asyncio.sleep(max(_RATE_LIMITED_RETRY_SECONDS, seconds))
+            retried = True
 
     async def _search_arxiv(
         self, query: str, terms: str, max_results: int
@@ -313,7 +300,7 @@ class ScholarlySearchService:
                     url=url,
                     title=title,
                     snippet=_clean(entry.findtext(f"{_ATOM}summary"))[:_SNIPPET_CHARS],
-                    published_at=_clean(entry.findtext(f"{_ATOM}published"))[:10] or None,
+                    published_at=_clean(entry.findtext(f"{_ATOM}published")),
                 )
             )
         return hits
@@ -345,7 +332,7 @@ class ScholarlySearchService:
                     snippet=_openalex_abstract(work.get("abstract_inverted_index"))[
                         :_SNIPPET_CHARS
                     ],
-                    published_at=work.get("publication_date") or None,
+                    published_at=work.get("publication_date"),
                 )
             )
         return hits
@@ -379,7 +366,6 @@ class ScholarlySearchService:
             title = _clean(document.get("title"))
             if not title:
                 continue
-            published = str(document.get("sortpubdate") or "")[:10].replace("/", "-")
             # PubMed article pages answer plain fetches with a cookie
             # challenge; the free full text on PMC reads cleanly.
             pmc_id = next(
@@ -406,7 +392,9 @@ class ScholarlySearchService:
                         )
                         if part
                     ),
-                    published_at=published or None,
+                    # Not sortpubdate, which fills an unknown month or
+                    # day with 01 and so dates a paper earlier than it is.
+                    published_at=document.get("pubdate"),
                 )
             )
         return hits

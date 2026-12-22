@@ -4,11 +4,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from ..normalize import printable
+
+
+BlockType = Literal["heading", "paragraph", "list_item", "table", "blockquote", "code", "caption"]
 
 
 class ContentBlock(BaseModel):
-    type: Literal["heading", "paragraph", "list_item", "table", "blockquote", "code", "caption"]
+    type: BlockType
     text: str
 
 
@@ -31,6 +36,11 @@ class ScrapedPage(BaseModel):
     fetch_error: str | None = None
     http_status: int | None = None
     site_name: str | None = None
+
+    @field_validator("title", "text")
+    @classmethod
+    def _printable(cls, text: str) -> str:
+        return printable(text)
 
 
 @dataclass(slots=True)

@@ -19,7 +19,7 @@ def test_search_cache_deduplicates_queries(monkeypatch):
                 {"href": "https://example.com/1", "title": "T1", "body": "B1"},
             ]
 
-    monkeypatch.setattr("shandu.services.search._resolve_ddgs", lambda: FakeDDGS)
+    monkeypatch.setattr("shandu.services.search.DDGS", FakeDDGS)
     service = SearchService()
 
     async def run_searches():
@@ -47,7 +47,7 @@ def test_search_cache_respects_different_params(monkeypatch):
             calls.append(f"{query}:{max_results}")
             return [{"href": f"https://example.com/{max_results}", "title": "T", "body": "B"}]
 
-    monkeypatch.setattr("shandu.services.search._resolve_ddgs", lambda: CountingDDGS)
+    monkeypatch.setattr("shandu.services.search.DDGS", CountingDDGS)
     service = SearchService()
 
     asyncio.run(service.search("ai", 5))
@@ -66,7 +66,7 @@ def test_search_cache_expires_after_ttl(monkeypatch):
         def text(self, **kwargs):
             return [{"href": "https://x.com", "title": "X", "body": "Y"}]
 
-    monkeypatch.setattr("shandu.services.search._resolve_ddgs", lambda: MinimalDDGS)
+    monkeypatch.setattr("shandu.services.search.DDGS", MinimalDDGS)
     service = SearchService()
     service._cache_ttl = 60.0
 
@@ -90,7 +90,7 @@ def test_one_search_service_serves_one_event_loop_after_another(monkeypatch):
             time.sleep(0.01)
             return [{"href": f"https://example.com/{query}", "title": query, "body": "B"}]
 
-    monkeypatch.setattr("shandu.services.search._resolve_ddgs", lambda: SlowDDGS)
+    monkeypatch.setattr("shandu.services.search.DDGS", SlowDDGS)
     service = SearchService()
     service._api = None
 

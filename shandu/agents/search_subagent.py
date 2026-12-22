@@ -40,7 +40,7 @@ from ..runtime.costing import collect_llm_usage
 from ..runtime.roles import role_model
 from ..services.findings import verified_claims
 from ..services.scrape.service import canonicalize_url
-from ..services.search import _host_matches
+from ..services.search import host_matches
 
 logger = logging.getLogger(__name__)
 
@@ -420,9 +420,9 @@ class SearchSubagent:
     @staticmethod
     def _in_scope(url: str, published_at: str | None, request: ResearchRequest) -> bool:
         """Whether a source passes the request's domain and date filters."""
-        if request.include_domains and not _host_matches(url, request.include_domains):
+        if request.include_domains and not host_matches(url, request.include_domains):
             return False
-        if _host_matches(url, request.exclude_domains):
+        if host_matches(url, request.exclude_domains):
             return False
         return request.since is None or not _dated_before(published_at, request.since)
 

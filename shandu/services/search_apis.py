@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from typing import Any
 
 import aiohttp
+
+from .per_loop import LoopSession
 
 # Each API's environment variable: a key, or for SearXNG the instance URL.
 API_ENV = {
@@ -28,8 +29,9 @@ class ApiSearchClient:
     def __init__(self, provider: str, credential: str) -> None:
         self.provider = provider
         self._credential = credential
-        self._session: aiohttp.ClientSession | None = None
-        self._session_loop: asyncio.AbstractEventLoop | None = None
+        self._session = LoopSession(
+            lambda: aiohttp.ClientSession(timeout=_TIMEOUT, trust_env=True)
+        )
 
     async def search(self, query: str, max_results: int) -> list[Mapping[str, Any]]:
         count = min(max_results, _MAX_RESULTS_PER_CALL)
@@ -45,7 +47,8 @@ class ApiSearchClient:
             payload = await self._request(
                 "GET",
                 "https://api.search.brave.com/res/v1/web/search",
-                params={"q": query, "count": count},
+                # Snippets otherwise mark the query's words with <strong> tags.
+                params={"q": query, "count": count, "text_decorations": "false"},
                 headers={"X-Subscription-Token": self._credential, "Accept": "application/json"},
             )
             items, body, date = (payload.get("web") or {}).get("results"), "description", "page_age"
@@ -88,21 +91,11 @@ class ApiSearchClient:
         return entries
 
     async def aclose(self) -> None:
-        session = self._session
-        self._session = None
-        self._session_loop = None
-        if session is not None and not session.closed:
-            await session.close()
+        await self._session.aclose()
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        if self._session is None or self._session.closed or self._session_loop is not loop:
-            old = self._session
-            self._session = aiohttp.ClientSession(timeout=_TIMEOUT)
-            self._session_loop = loop
-            if old is not None and not old.closed:
-                await old.close()
-        async with self._session.request(method, url, **kwargs) as response:
+        session = await self._session.get()
+        async with session.request(method, url, **kwargs) as response:
             response.raise_for_status()
             payload = await response.json(content_type=None)
         return payload if isinstance(payload, dict) else {}

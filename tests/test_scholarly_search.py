@@ -4,10 +4,12 @@ import asyncio
 import json
 import logging
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from shandu.services import scholarly
+from shandu.services.per_loop import LoopSession
 from shandu.services.scholarly import ScholarlySearchService
 
 _ARXIV_FEED = """<?xml version="1.0" encoding="UTF-8"?>
@@ -254,6 +256,25 @@ def test_a_spent_rate_limit_pauses_the_provider_with_one_warning(caplog) -> None
     assert "openalex is rate limited for 60 minutes" in warnings[0]
 
 
+def test_a_rate_limit_outlasts_the_pause_a_timeout_began() -> None:
+    service = ScholarlySearchService()
+
+    async def fail(query, terms, max_results):
+        if query == "slow":
+            await asyncio.sleep(0.01)
+            raise scholarly._RateLimitSpent(3600)
+        raise TimeoutError
+
+    service._search_arxiv = service._search_openalex = service._search_pubmed = fail
+
+    async def run() -> None:
+        await asyncio.gather(service.search("quick", 8), service.search("slow", 8))
+
+    asyncio.run(run())
+
+    assert all(until - time.monotonic() > 3000 for until in service._resting_until.values())
+
+
 def test_only_a_long_retry_after_skips_the_retry(monkeypatch) -> None:
     from aiohttp import web
 
@@ -321,10 +342,9 @@ def test_scholarly_http_error_redacts_api_key_query_params(monkeypatch) -> None:
             del url, params
             return FakeResponse()
 
-    service._session = FakeSession()  # type: ignore[assignment]
+    service._session = LoopSession(FakeSession)
 
     async def run() -> None:
-        service._session_loop = asyncio.get_running_loop()
         with pytest.raises(RuntimeError) as exc_info:
             await service._get("https://api.openalex.org/works", {"api_key": "super-secret-openalex-key"})
         assert "super-secret-openalex-key" not in str(exc_info.value)
@@ -343,3 +363,65 @@ def test_provider_throttle_serves_one_event_loop_after_another() -> None:
 
     asyncio.run(run())
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("pubdate", "published_at"),
+    [("2024", "2024"), ("2024 Jul", "2024-07"), ("2024 Jul-Aug", "2024"), ("2024 Jul 4", "2024-07-04")],
+)
+def test_pubmed_dates_keep_the_precision_of_the_record(pubdate, published_at) -> None:
+    service = _service()
+    fake_get = service._get
+
+    async def get(url, params):
+        if url != scholarly._PUBMED_SUMMARY_URL:
+            return await fake_get(url, params)
+        # sortpubdate fills an unknown month or day with 01.
+        record = {"title": "Paper", "pubdate": pubdate, "sortpubdate": "2024/01/01 00:00"}
+        return json.dumps({"result": {"111": record}})
+
+    service._get = get
+    hits = asyncio.run(service.search("q site:nih.gov", 8))
+    assert [hit.published_at for hit in hits if hit.title == "Paper"] == [published_at]
+
+
+def test_a_provider_failure_without_a_message_names_the_exception() -> None:
+    service = ScholarlySearchService()
+
+    async def timed_out(url, params):
+        raise TimeoutError
+
+    service._get = timed_out
+    asyncio.run(service.search("q", 8))
+    assert service.last_error_for("q", 8) == (
+        "arxiv: TimeoutError; openalex: TimeoutError; pubmed: TimeoutError"
+    )
+
+
+def test_a_provider_that_times_out_rests_for_a_minute(monkeypatch, caplog) -> None:
+    service = _service()
+    answered = service._get
+
+    async def get(url, params):
+        if url == scholarly._OPENALEX_URL:
+            service.seen_urls.append(url)
+            raise TimeoutError
+        return await answered(url, params)
+
+    service._get = get
+    now = [1000.0]
+    monkeypatch.setattr(scholarly, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def asks_openalex(query: str) -> bool:
+        service.seen_urls.clear()
+        asyncio.run(service.search(query, 8))
+        return scholarly._OPENALEX_URL in service.seen_urls
+
+    with caplog.at_level(logging.WARNING, logger="shandu.services.scholarly"):
+        assert asks_openalex("a")
+        now[0] += 59
+        assert not asks_openalex("b")
+        now[0] += 2
+        assert asks_openalex("c")
+
+    assert "openalex timed out" in caplog.records[0].message

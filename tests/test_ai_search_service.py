@@ -91,7 +91,7 @@ def test_ai_search_handles_empty_sources() -> None:
 
 
 def test_ai_search_attaches_scraped_excerpt_for_noncanonical_hit_url() -> None:
-    from shandu.services.scrape.service import _canonicalize_url
+    from shandu.services.scrape.service import canonicalize_url
 
     class NonCanonicalSearch:
         async def search(self, query: str, max_results: int) -> list[SearchHit]:
@@ -102,8 +102,8 @@ def test_ai_search_attaches_scraped_excerpt_for_noncanonical_hit_url() -> None:
         async def scrape_many(self, urls: list[str]) -> tuple[list[ScrapedPage], int]:
             pages = [
                 ScrapedPage(
-                    requested_url=_canonicalize_url(url),
-                    url=_canonicalize_url(url),
+                    requested_url=canonicalize_url(url),
+                    url=canonicalize_url(url),
                     title="Home",
                     text="Body text from the homepage.",
                     domain="example.com",

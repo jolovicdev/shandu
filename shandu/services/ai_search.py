@@ -1,25 +1,33 @@
 from __future__ import annotations
 
-import logging
+from datetime import date
+from typing import Any
+from urllib.parse import urlsplit
 
-from blackgeorge import Job, Worker
+from pydantic_ai import Agent, RunUsage
 
-from ..contracts import AISearchResult, AISearchSource
-from ..interfaces import DetailLevel, RuntimeExecutionLike, ScrapeServiceLike, SearchServiceLike
-from ..prompts import aisearch_expected_output, aisearch_instructions, aisearch_job
-from ..runtime.calls import ProviderRejectedError, report_failure_reason, writer_call
-from ..runtime.costing import collect_llm_usage
-from .scrape.service import canonicalize_url
+from ..contracts import AISearchResult, AISearchSource, CitationEntry, DetailLevel
+from ..prompts import AISEARCH_INSTRUCTIONS, aisearch_job
+from ..runtime.models import ModelCallError, ModelRuntime
+from .report import render_report
+from .scrape import ScrapeService, canonicalize_url
+from .normalize import normalize_host
+from .search import SearchHit, SearchService
 
-logger = logging.getLogger(__name__)
+MAX_RESULTS = 20
+MAX_PAGES = 10
+# What the pages read share between them in the prompt.
+_PAGE_CHARS = 60_000
+_WORD_CEILINGS: dict[DetailLevel, int] = {"concise": 200, "standard": 500, "high": 1000}
+
+_answerer = Agent(name="quick_answer", instructions=AISEARCH_INSTRUCTIONS)
 
 
 class AISearchService:
+    """Answers a question from one search and the pages behind its top hits."""
+
     def __init__(
-        self,
-        runtime: RuntimeExecutionLike,
-        search_service: SearchServiceLike,
-        scrape_service: ScrapeServiceLike,
+        self, runtime: ModelRuntime, search_service: SearchService, scrape_service: ScrapeService
     ) -> None:
         self._runtime = runtime
         self._search = search_service
@@ -32,126 +40,82 @@ class AISearchService:
         max_pages: int = 3,
         detail_level: DetailLevel = "standard",
     ) -> AISearchResult:
-        effective_max_results = max(1, min(max_results, 20))
-        hits = await self._search.search(query, max_results=effective_max_results)
-        unique_hits = []
-        seen_keys: set[str] = set()
-        for hit in hits:
-            key = canonicalize_url(hit.url) or hit.url
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            unique_hits.append((key, hit))
-
-        if not unique_hits:
-            empty_stats: dict[str, object] = {"sources": 0, "scraped_pages": 0}
-            error_for = getattr(self._search, "last_error_for", None)
-            search_error = (
-                error_for(query, effective_max_results)
-                if callable(error_for)
-                else getattr(self._search, "last_error", None)
-            )
-            if search_error:
-                empty_stats["search_error"] = search_error
+        max_results = max(1, min(MAX_RESULTS, max_results))
+        max_pages = max(1, min(MAX_PAGES, max_pages))
+        hits: dict[str, SearchHit] = {}
+        for hit in await self._search.search(query, max_results):
+            if url := canonicalize_url(hit.url):
+                hits.setdefault(url, hit)
+        if not hits:
+            error = self._search.last_error_for(query, max_results)
             return AISearchResult(
                 query=query,
-                answer_markdown=f"# {query}\n\nNo search results were returned for this query.",
-                sources=[],
-                run_stats=empty_stats,
+                answer_markdown=f"# {query}\n\nThe search returned no results.",
+                run_stats={"search_error": error} if error else {},
             )
-
-        urls = [hit.url for _, hit in unique_hits[: max(1, min(max_pages, 10))]]
-        scraped_pages, scrape_missed = await self._scrape.scrape_many(urls)
-        scraped_by_url = {page.requested_url: page for page in scraped_pages}
-
-        sources: list[AISearchSource] = []
-        for key, hit in unique_hits:
-            page = scraped_by_url.get(key) or scraped_by_url.get(hit.url)
-            excerpt = ""
-            if page is not None and page.fetch_error is None:
-                excerpt = page.text[:1400].strip()
-            snippet = hit.snippet.strip() if hit.snippet.strip() else excerpt[:300]
-            sources.append(
-                AISearchSource(
-                    title=hit.title.strip() or hit.url,
-                    url=hit.url,
-                    snippet=snippet,
-                    text_excerpt=excerpt,
-                )
+        pages, _ = await self._scrape.scrape_many(list(hits)[:max_pages])
+        texts = {page.requested_url: page.text for page in pages if page.fetch_error is None}
+        sources = [
+            AISearchSource(
+                title=hit.title,
+                url=hit.url,
+                snippet=hit.snippet,
+                text_excerpt=texts.get(key, "")[: _PAGE_CHARS // max(1, len(texts))],
             )
+            for key, hit in hits.items()
+        ]
 
-        min_words = self._word_target(detail_level)
-        payload = {
-            "query": query,
-            "detail_level": detail_level,
-            "sources": [source.model_dump(mode="json") for source in sources],
-        }
-        worker = Worker(
-            name="AISearchAnalyst",
-            model=self._runtime.settings.model,
-            instructions=aisearch_instructions(),
-        )
-        job = Job(
-            input=aisearch_job(payload, min_words),
-            expected_output=aisearch_expected_output(),
-        )
-        llm_usage = None
-        successful_pages = max(0, len(scraped_pages) - scrape_missed)
+        usage = RunUsage()
+        stats: dict[str, Any] = {"scraped_pages": len(texts)}
         try:
-            report = await writer_call(self._runtime, worker, job)
-            llm_usage = collect_llm_usage(report)
-            content = getattr(report, "content", None)
-            if report.status == "completed" and isinstance(content, str) and content.strip():
-                answer_stats: dict[str, object] = {
-                    "sources": len(sources),
-                    "scraped_pages": successful_pages,
-                    "scrape_missed": scrape_missed,
-                }
-                if llm_usage:
-                    answer_stats["llm_usage"] = llm_usage
-                return AISearchResult(
-                    query=query,
-                    answer_markdown=content.strip(),
-                    sources=sources,
-                    run_stats=answer_stats,
-                )
-            reason = report_failure_reason(report)
-            logger.warning("AI search call did not complete: %s", reason)
-        except ProviderRejectedError:
-            raise
-        except Exception:
-            reason = "aisearch raised before completing"
-            logger.warning("AI search call failed", exc_info=True)
-
-        fallback_lines = [f"# {query}", "", "## Answer", ""]
-        for idx, source in enumerate(sources[:8], start=1):
-            snippet = source.snippet or source.text_excerpt[:260]
-            if not snippet:
-                continue
-            fallback_lines.append(f"{snippet} [{idx}]")
-            fallback_lines.append("")
-        fallback_lines.extend(["## Sources", ""])
-        for idx, source in enumerate(sources, start=1):
-            fallback_lines.append(f"- [{idx}] {source.title} - {source.url}")
-        fallback_stats: dict[str, object] = {
-            "sources": len(sources),
-            "scraped_pages": successful_pages,
-            "scrape_missed": scrape_missed,
-            "fallback_reason": reason,
-        }
-        if llm_usage:
-            fallback_stats["llm_usage"] = llm_usage
+            answer = await self._runtime.call(
+                _answerer,
+                aisearch_job(
+                    {
+                        "query": query,
+                        "today": date.today().isoformat(),
+                        "sources": [
+                            {"citation_id": number, **source.model_dump()}
+                            for number, source in enumerate(sources, start=1)
+                        ],
+                    },
+                    _WORD_CEILINGS[detail_level],
+                ),
+                role="writer",
+                usage=usage,
+            )
+        except ModelCallError as exc:
+            stats["fallback_reason"] = str(exc)
+            answer = _snippets(query, list(hits.values()))
+        report = render_report(answer, _ledger(sources))
+        by_url = {source.url: source for source in sources}
+        stats["llm_tokens"] = usage.total_tokens
+        if usage.cost is not None:
+            stats["usd_spent"] = round(float(usage.cost), 6)
         return AISearchResult(
             query=query,
-            answer_markdown="\n".join(fallback_lines).strip(),
-            sources=sources,
-            run_stats=fallback_stats,
+            answer_markdown=report.markdown,
+            # In the order the answer numbers them.
+            sources=[by_url[entry.url] for entry in report.citations],
+            run_stats=stats,
         )
 
-    @staticmethod
-    def _word_target(detail_level: DetailLevel) -> int:
-        if detail_level == "concise":
-            return 700
-        if detail_level == "standard":
-            return 1300
-        return 2000
+
+def _ledger(sources: list[AISearchSource]) -> list[CitationEntry]:
+    today = date.today().isoformat()
+    return [
+        CitationEntry(
+            citation_id=number,
+            url=source.url,
+            title=source.title,
+            publisher=normalize_host(urlsplit(source.url).hostname or ""),
+            accessed_at=today,
+        )
+        for number, source in enumerate(sources, start=1)
+    ]
+
+
+def _snippets(query: str, hits: list[SearchHit]) -> str:
+    lines = [f"# {query}", "", "The model call failed; these are the search results.", ""]
+    lines += [f"- {hit.snippet or hit.title} [{number}]" for number, hit in enumerate(hits, 1)]
+    return "\n".join(lines)

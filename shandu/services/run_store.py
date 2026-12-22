@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from pydantic import TypeAdapter
+from pydantic_ai import RunUsage
 
 from ..config import config
 from ..contracts import (
@@ -24,8 +29,24 @@ from ..contracts import (
 from .findings import build_findings
 
 
+_USAGE = TypeAdapter(RunUsage)
+# The entry in a usage's details that counts the requests whose response
+# carried no price. RunUsage.cost sums the others.
+UNPRICED = "unpriced_requests"
+
+
 class RunNotFoundError(LookupError):
     pass
+
+
+def _run_request(directory: Path) -> dict[str, Any] | None:
+    """The request of the run in a directory, or None for a directory that is
+    no run, which is neither listed nor deleted. Every release stored a request
+    with these fields."""
+    request = _read_json(directory / "request.json")
+    if isinstance(request, dict) and {"query", "max_iterations", "parallelism"} <= request.keys():
+        return request
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +54,6 @@ class CompletedIteration:
     index: int
     plan: IterationPlan
     synthesis: IterationSynthesis
-    counters: dict[str, Any]
     # The loop ended after this iteration. Stored with the iteration itself,
     # so a run interrupted before mark_research_done resumes to the report
     # instead of into an iteration it had ruled out.
@@ -47,6 +67,8 @@ class StoredRun:
     status: dict[str, Any]
     evidence: list[tuple[int, EvidenceRecord]]
     iterations: list[CompletedIteration]
+    usage: RunUsage
+    fallback_reasons: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +80,8 @@ class RunSummary:
     citation_count: int | None
     usd_spent: float | None
     report_path: Path | None
+    # Some model calls reported no price, so more than usd_spent was spent.
+    cost_is_partial: bool = False
 
 
 def _now() -> str:
@@ -136,6 +160,22 @@ def _append_jsonl(path: Path, lines: list[str]) -> None:
             handle.write(line + "\n")
 
 
+def _stored_usage(status: dict[str, Any]) -> RunUsage:
+    if "usage" in status:
+        return _USAGE.validate_python(status["usage"])
+    # Shandu 4 kept its own totals.
+    totals = status.get("llm_totals") or {}
+    calls = totals.get("llm_calls", 0)
+    unpriced = calls - totals.get("cost_events", calls if totals.get("cost_usd") else 0)
+    return RunUsage(
+        requests=calls,
+        details={UNPRICED: unpriced} if unpriced > 0 else {},
+        input_tokens=totals.get("prompt_tokens", 0),
+        output_tokens=totals.get("completion_tokens", 0),
+        cost=Decimal(str(totals["cost_usd"])) if totals.get("cost_usd") else None,
+    )
+
+
 class RunStore:
     """One directory per research run under ``root``.
 
@@ -175,19 +215,31 @@ class RunStore:
             {"status": "running", "created_at": created, "updated_at": created},
         )
 
+    def delete(self, run_id: str) -> None:
+        directory = self.run_dir(run_id)
+        if _run_request(directory) is None:
+            raise RunNotFoundError(run_id)
+        shutil.rmtree(directory)
+
     def set_status(self, run_id: str, status: str, error: str | None = None) -> None:
         self._patch_status(run_id, status=status, updated_at=_now(), error=error or None)
 
     def save_brief(self, run_id: str, brief: ResearchBrief) -> None:
         _write_json(self.run_dir(run_id) / "brief.json", brief.model_dump(mode="json"))
 
-    def mark_research_done(self, run_id: str) -> None:
-        self._patch_status(run_id, research_done=True)
+    def mark_research_done(self, run_id: str, *, stopped_at_budget: bool = False) -> None:
+        self._patch_status(
+            run_id, research_done=True, stopped_at_budget=stopped_at_budget or None
+        )
 
-    def record_spend(self, run_id: str, llm_totals: dict[str, Any]) -> None:
-        """Keep the run's metered totals current, so a resume after an
-        interruption still counts what the interrupted iteration spent."""
-        self._patch_status(run_id, llm_totals=dict(llm_totals))
+    def save_spend(self, run_id: str, usage: RunUsage, fallback_reasons: list[str]) -> None:
+        """Keep the run's spend current, so a resume after an interruption
+        still counts what the interrupted iteration spent."""
+        self._patch_status(
+            run_id,
+            usage=_USAGE.dump_python(usage, mode="json"),
+            fallback_reasons=fallback_reasons or None,
+        )
 
     def _patch_status(self, run_id: str, **fields: Any) -> None:
         """Update status.json fields; a None value removes the field."""
@@ -254,7 +306,6 @@ class RunStore:
                     "iteration": iteration.index,
                     "plan": iteration.plan.model_dump(mode="json"),
                     "synthesis": iteration.synthesis.model_dump(mode="json"),
-                    "counters": iteration.counters,
                     "ends_research": iteration.ends_research,
                 }
             )
@@ -306,7 +357,6 @@ class RunStore:
                         index=int(row["iteration"]),
                         plan=IterationPlan.model_validate(row["plan"]),
                         synthesis=IterationSynthesis.model_validate(row["synthesis"]),
-                        counters=dict(row.get("counters") or {}),
                         ends_research=row.get("ends_research") is True,
                     )
                 )
@@ -321,12 +371,15 @@ class RunStore:
             except ValueError:
                 brief = None
         raw_status = _read_json(directory / "status.json")
+        status = raw_status if isinstance(raw_status, dict) else {}
         return StoredRun(
             request=ResearchRequest.model_validate(request_payload),
             brief=brief,
-            status=raw_status if isinstance(raw_status, dict) else {},
+            status=status,
             evidence=evidence,
             iterations=iterations,
+            usage=_stored_usage(status),
+            fallback_reasons=list(status.get("fallback_reasons") or []),
         )
 
     def load_result(self, run_id: str) -> ResearchRunResult:
@@ -374,8 +427,8 @@ class RunStore:
         for directory in self.root.iterdir():
             if not directory.is_dir() or directory.name.startswith("."):
                 continue
-            request = _read_json(directory / "request.json")
-            if not isinstance(request, dict):
+            request = _run_request(directory)
+            if request is None:
                 continue
             raw_status = _read_json(directory / "status.json")
             status = raw_status if isinstance(raw_status, dict) else {}
@@ -390,7 +443,7 @@ class RunStore:
             summaries.append(
                 RunSummary(
                     run_id=directory.name,
-                    query=str(request.get("query", "")),
+                    query=str(request["query"]),
                     status=str(status.get("status", "unknown")),
                     created_at=str(status.get("created_at", "")),
                     citation_count=citations
@@ -400,6 +453,7 @@ class RunStore:
                     if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0
                     else None,
                     report_path=report if report.is_file() else None,
+                    cost_is_partial=bool(stats.get("unpriced_model_calls")),
                 )
             )
         summaries.sort(key=lambda item: item.created_at, reverse=True)
@@ -407,4 +461,4 @@ class RunStore:
 
 
 def default_run_store() -> RunStore:
-    return RunStore(Path(str(config.get("runtime", "storage_dir"))) / "runs")
+    return RunStore(config.storage_dir / "runs")

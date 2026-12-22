@@ -1,24 +1,7 @@
 from __future__ import annotations
 
-import asyncio
-from pathlib import Path
-from types import SimpleNamespace
-
-from click.testing import CliRunner
-
-from shandu.agents.search_subagent import SearchSubagent, _ExtractionPayload
-from shandu.cli import ShanduEngine, cli
-from shandu.contracts import (
-    Claim,
-    EvidenceRecord,
-    ResearchBrief,
-    ResearchRequest,
-    ResearchRunResult,
-    SubagentTask,
-)
+from shandu.contracts import Claim, EvidenceRecord, ResearchBrief
 from shandu.services.findings import build_findings, coverage_matrix, verified_claims
-from shandu.services.scrape import ScrapedPage
-from shandu.services.search import SearchHit
 
 _PAGE = "KIVI quantizes the key cache per channel.\n\nIt cuts peak memory by  2.6x on Llama-2-7B."
 
@@ -108,109 +91,7 @@ def test_coverage_matrix_rates_independent_credible_support() -> None:
     ]
 
 
-class _ClaimDesk:
-    async def arun(self, worker, job):
-        del worker, job
-        return SimpleNamespace(
-            status="completed",
-            data=_ExtractionPayload(
-                snippet="s",
-                extracted_text="t",
-                confidence=0.5,
-                source_class="unknown",
-                authorship="anonymous",
-                is_promotional=False,
-                self_published=False,
-                summarizes_inaccessible_source=False,
-                claims=[
-                    Claim(statement="per-channel keys", quote="quantizes the key cache per channel", sub_question=1),
-                    Claim(statement="invented", quote="it doubles throughput", sub_question=1),
-                ],
-            ),
-            metrics={},
-        )
-
-
-class _OneHit:
-    async def search(self, query, max_results):
-        return [SearchHit(query=query, url="https://arxiv.org/abs/1", title="KIVI", snippet="s")]
-
-
-class _OnePage:
-    async def scrape_many(self, urls):
-        return [
-            ScrapedPage(requested_url=url, url=url, title="KIVI", text=_PAGE, domain="arxiv.org")
-            for url in urls
-        ], 0
-
-
-def test_extraction_stores_only_claims_found_in_the_page() -> None:
-    runtime = SimpleNamespace(settings=SimpleNamespace(model="m"), desk=_ClaimDesk())
-    subagent = SearchSubagent(runtime, _OneHit(), _OnePage())
-
-    evidence = asyncio.run(
-        subagent.execute_task(
-            "run:r",
-            SubagentTask(task_id="t", focus="f", search_queries=["kivi"]),
-            ResearchRequest(query="q"),
-            brief=ResearchBrief(scope="s", sub_questions=["how does KIVI quantize?"]),
-        )
-    )
-
-    assert [claim.statement for claim in evidence[0].claims] == ["per-channel keys"]
-
-
-def test_depth_preset_sets_budgets_and_flags_override_it(monkeypatch) -> None:
-    seen: dict[str, ResearchRequest] = {}
-
-    async def run(request, progress_callback=None):
-        seen["request"] = request
-        return ResearchRunResult(run_id="r", request=request, report_markdown="Body")
-
-    engine = SimpleNamespace(run=run, close=lambda: None, report_path=lambda run_id: Path("missing"))
-    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
-
-    result = CliRunner(mix_stderr=False).invoke(
-        cli, ["run", "q", "--depth", "max", "--max-iterations", "2"]
-    )
-
-    assert result.exit_code == 0, result.output
-    request = seen["request"]
-    assert request.depth == "max"
-    assert (request.max_iterations, request.parallelism, request.max_pages_per_task) == (2, 6, 8)
-    assert request.max_searches_per_task == 10
-
-
-def test_standard_depth_matches_the_default_budgets(monkeypatch) -> None:
-    seen: list[ResearchRequest] = []
-
-    async def run(request, progress_callback=None):
-        seen.append(request)
-        return ResearchRunResult(run_id="r", request=request, report_markdown="Body")
-
-    engine = SimpleNamespace(run=run, close=lambda: None, report_path=lambda run_id: Path("missing"))
-    monkeypatch.setattr(ShanduEngine, "from_config", classmethod(lambda cls: engine))
-
-    for args in (["run", "q"], ["run", "q", "--depth", "standard"]):
-        result = CliRunner(mix_stderr=False).invoke(cli, args)
-        assert result.exit_code == 0, result.output
-
-    fields = {
-        "depth",
-        "max_iterations",
-        "parallelism",
-        "max_pages_per_task",
-        "max_results_per_query",
-        "max_searches_per_task",
-    }
-    default, standard = (request.model_dump(include=fields) for request in seen)
-    assert default == standard
-
-
 def test_findings_unicode_merge_and_www_domain_dedup() -> None:
-    from shandu.contracts import Claim, EvidenceRecord, ResearchBrief
-    from shandu.services.findings import build_findings, coverage_matrix
-
     brief = ResearchBrief(scope="s", sub_questions=["q1"])
     ev1 = EvidenceRecord(
         evidence_id="e1",
@@ -240,6 +121,17 @@ def test_findings_unicode_merge_and_www_domain_dedup() -> None:
     matrix = coverage_matrix(brief, [ev1, ev2])
     assert matrix[0].credible_sources == 1
     assert matrix[0].strength == "moderate"
+
+
+def test_claims_that_swap_their_subjects_are_not_merged() -> None:
+    findings = build_findings(
+        [
+            _record("e1", "a.org", 0.9, Claim(statement="A is faster than B", quote="q1")),
+            _record("e2", "b.org", 0.9, Claim(statement="B is faster than A", quote="q2")),
+        ]
+    )
+
+    assert [finding.evidence_ids for finding in findings] == [["e1"], ["e2"]]
 
 
 def test_build_findings_does_not_merge_conflicting_numbers_or_negations() -> None:

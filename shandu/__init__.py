@@ -7,7 +7,7 @@ from .contracts import AISearchResult, ResearchRequest, ResearchRunResult, RunEv
 if TYPE_CHECKING:
     from .engine import ShanduEngine
 
-__version__ = "4.0.1"
+__version__ = "5.0.0"
 
 __all__ = ["AISearchResult", "ResearchRequest", "ResearchRunResult", "RunEvent", "ShanduEngine"]
 

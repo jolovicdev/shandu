@@ -1,82 +1,31 @@
 from __future__ import annotations
 
 import pytest
+from markdown_it import MarkdownIt
 
-from shandu.contracts import (
-    CitationEntry,
-    FinalReportDraft,
-    ReportSection,
-    ResearchRequest,
+from shandu.contracts import CitationEntry
+from shandu.services.report import (
+    _strip_provenance_columns,
+    render_report,
 )
-from shandu.services.report import ReportService
 
 
-def test_report_service_renders_expected_sections() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Test query")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[ReportSection(heading="Analysis", content="Body")],
-    )
-    citations = [
-        CitationEntry(
-            citation_id=1,
-            evidence_ids=["e1"],
-            url="https://example.com",
-            title="Example",
-            publisher="example.com",
-            accessed_at="2026-02-21",
-        )
-    ]
+def test_report_appends_references_to_the_writers_markdown() -> None:
+    rendered = render_report("# Report\n\n## Analysis\n\nBody", _single_citation()).markdown
 
-    rendered = service.render(request, draft, citations)
-    assert "# Report" in rendered
-    assert "## Analysis" in rendered
+    assert rendered.startswith("# Report\n\n## Analysis")
     assert "## References" in rendered
 
 
-def test_report_service_respects_prebuilt_markdown() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Test query")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown="# Report\n\n## Executive Summary\n\nText",
-    )
-    citations = [
-        CitationEntry(
-            citation_id=1,
-            evidence_ids=["e1"],
-            url="https://example.com",
-            title="Example",
-            publisher="example.com",
-            accessed_at="2026-02-21",
-        )
-    ]
-
-    rendered = service.render(request, draft, citations)
-    assert rendered.startswith("# Report")
-    assert "## References" in rendered
-
-
-def test_report_service_normalizes_evidence_id_markers_to_numeric_citations() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Predict top jobs")
+def test_report_normalizes_evidence_id_markers_to_numeric_citations() -> None:
     evidence_id = "e1-alpha"
     orphan_md5 = "a93a4e1b65ff42009c95f52329c5179e"
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "## Executive Summary\n\n"
-            f"Energy demand is rising [{evidence_id}][{evidence_id}] and market salaries are rising [1][99] despite [{orphan_md5}].\n\n"
-            "## References\n\n"
-            f"[{evidence_id}] random"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "## Executive Summary\n\n"
+        f"Energy demand is rising [{evidence_id}][{evidence_id}] and market salaries are rising [1][99] despite [{orphan_md5}].\n\n"
+        "## References\n\n"
+        f"[{evidence_id}] random"
     )
     citations = [
         CitationEntry(
@@ -89,7 +38,7 @@ def test_report_service_normalizes_evidence_id_markers_to_numeric_citations() ->
         )
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert f"[{evidence_id}]" not in rendered
     assert "rising [1]" in rendered
@@ -101,16 +50,11 @@ def test_report_service_normalizes_evidence_id_markers_to_numeric_citations() ->
 
 
 def test_dropped_markers_take_their_leading_space_with_them() -> None:
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n## Summary\n\n"
-            "The reply could not be read [99]. Signal depends on size [1] and density [42], mostly.\n"
-            "Size grew\u00a0[99].\n\n"
-            "- An item\n    [99] continues here [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n## Summary\n\n"
+        "The reply could not be read [99]. Signal depends on size [1] and density [42], mostly.\n"
+        "Size grew\u00a0[99].\n\n"
+        "- An item\n    [99] continues here [1].\n"
     )
     citations = [
         CitationEntry(
@@ -123,7 +67,7 @@ def test_dropped_markers_take_their_leading_space_with_them() -> None:
         )
     ]
 
-    rendered = ReportService().render(ResearchRequest(query="q"), draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "The reply could not be read. Signal depends on size [1] and density, mostly." in rendered
     assert "Size grew." in rendered
@@ -131,17 +75,12 @@ def test_dropped_markers_take_their_leading_space_with_them() -> None:
 
 
 def test_placeholder_markers_are_removed() -> None:
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n## Summary\n\n"
-            "Ratings put the median at 1.98 [no marker]. A lead [Citation needed], then a fact [1].\n"
-            "Rates rose [no citation], fell [source needed], held [unsourced] and dipped [uncited].\n"
-            "Size fell\u00a0[no marker].\n\n"
-            "- An item\n    [no citation] continues here [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n## Summary\n\n"
+        "Ratings put the median at 1.98 [no marker]. A lead [Citation needed], then a fact [1].\n"
+        "Rates rose [no citation], fell [source needed], held [unsourced] and dipped [uncited].\n"
+        "Size fell\u00a0[no marker].\n\n"
+        "- An item\n    [no citation] continues here [1].\n"
     )
     citations = [
         CitationEntry(
@@ -154,7 +93,7 @@ def test_placeholder_markers_are_removed() -> None:
         )
     ]
 
-    rendered = ReportService().render(ResearchRequest(query="q"), draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "Ratings put the median at 1.98. A lead, then a fact [1]." in rendered
     assert "Rates rose, fell, held and dipped." in rendered
@@ -162,18 +101,11 @@ def test_placeholder_markers_are_removed() -> None:
     assert "- An item\n     continues here [1]." in rendered
 
 
-def test_report_service_reindexes_citation_numbers_without_gaps() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Compare X vs Y")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "## Executive Summary\n\n"
-            "A is strong [1]. B is strong [3]. C is emerging [4].\n"
-        ),
+def test_report_reindexes_citation_numbers_without_gaps() -> None:
+    markdown = (
+        "# Report\n\n"
+        "## Executive Summary\n\n"
+        "A is strong [1]. B is strong [3]. C is emerging [4].\n"
     )
     citations = [
         CitationEntry(
@@ -202,7 +134,7 @@ def test_report_service_reindexes_citation_numbers_without_gaps() -> None:
         ),
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "[4]" not in rendered
     assert "A is strong [1]. B is strong [2]. C is emerging [3]." in rendered
@@ -211,21 +143,14 @@ def test_report_service_reindexes_citation_numbers_without_gaps() -> None:
     assert '**[3] example.com** - "C". [Source](https://example.com/c)' in rendered
 
 
-def test_report_service_strips_plain_reference_sections_and_returns_used_citations() -> (
+def test_report_strips_plain_reference_sections_and_returns_used_citations() -> (
     None
 ):
-    service = ReportService()
-    request = ResearchRequest(query="Compare X vs Y")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Finding A is supported [2].\n\n"
-            "References\n\n"
-            "[1] model-invented reference that should be stripped"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "Finding A is supported [2].\n\n"
+        "References\n\n"
+        "[1] model-invented reference that should be stripped"
     )
     citations = [
         CitationEntry(
@@ -246,7 +171,7 @@ def test_report_service_strips_plain_reference_sections_and_returns_used_citatio
         ),
     ]
 
-    result = service.render_result(request, draft, citations)
+    result = render_report(markdown, citations)
 
     assert "model-invented reference" not in result.markdown
     assert (
@@ -257,21 +182,14 @@ def test_report_service_strips_plain_reference_sections_and_returns_used_citatio
     assert result.citations[0].title == "Used"
 
 
-def test_report_service_preserves_narrative_sources_section() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Evaluate source quality")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "## Sources\n\n"
-            "Source quality is mixed, with stronger peer-reviewed evidence "
-            "for one claim [1].\n\n"
-            "## Implications\n\n"
-            "This section should not be truncated [1]."
-        ),
+def test_report_preserves_narrative_sources_section() -> None:
+    markdown = (
+        "# Report\n\n"
+        "## Sources\n\n"
+        "Source quality is mixed, with stronger peer-reviewed evidence "
+        "for one claim [1].\n\n"
+        "## Implications\n\n"
+        "This section should not be truncated [1]."
     )
     citations = [
         CitationEntry(
@@ -284,7 +202,7 @@ def test_report_service_preserves_narrative_sources_section() -> None:
         )
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "## Sources" in rendered
     assert "Source quality is mixed" in rendered
@@ -315,7 +233,7 @@ def test_report_service_preserves_narrative_sources_section() -> None:
 def test_strip_provenance_column_drops_source_column(
     markdown, kept, dropped
 ) -> None:
-    result = ReportService()._strip_provenance_columns(markdown)
+    result = _strip_provenance_columns(markdown)
 
     for text in kept:
         assert text in result
@@ -331,34 +249,26 @@ def test_strip_provenance_keeps_a_list_item_table_indented() -> None:
         "  | A | 90 | [1] |"
     )
 
-    result = ReportService()._strip_provenance_columns(markdown)
+    result = _strip_provenance_columns(markdown)
 
     assert result == "- Results:\n\n  | Model | Score |\n  | --- | --- |\n  | A [1] | 90 |"
 
 
 def test_strip_provenance_leaves_malformed_and_clean_tables() -> None:
-    service = ReportService()
     malformed = "| A | Source |\n|---|---|\n| only one cell |"
     clean = "| A | B |\n|---|---|\n| 1 | 2 |"
 
-    assert service._strip_provenance_columns(malformed) == malformed
-    assert service._strip_provenance_columns(clean) == clean
+    assert _strip_provenance_columns(malformed) == malformed
+    assert _strip_provenance_columns(clean) == clean
 
 
-def test_report_service_strips_source_column_end_to_end() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Compare X vs Y")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Claim [1].\n\n"
-            "| Model | Value | Source |\n"
-            "|---|---|---|\n"
-            "| A | 10 | Epoch [1] |\n"
-        ),
+def test_report_strips_source_column_end_to_end() -> None:
+    markdown = (
+        "# Report\n\n"
+        "Claim [1].\n\n"
+        "| Model | Value | Source |\n"
+        "|---|---|---|\n"
+        "| A | 10 | Epoch [1] |\n"
     )
     citations = [
         CitationEntry(
@@ -371,7 +281,7 @@ def test_report_service_strips_source_column_end_to_end() -> None:
         )
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "| Source |" not in rendered
     assert "| A [1] | 10 |" in rendered
@@ -389,28 +299,16 @@ def test_source_column_of_data_survives_and_link_column_is_dropped() -> None:
         "| --- | --- | --- |\n"
         "| A | 95 | [Epoch](https://epoch.ai/a) |"
     )
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=f"# Report\n\n{energy}\n\n{links}\n",
-    )
+    markdown = f"# Report\n\n{energy}\n\n{links}\n"
 
-    rendered = ReportService().render(ResearchRequest(query="q"), draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert energy in rendered
     assert "| Model | Score |\n| --- | --- |\n| A | 95 |" in rendered
 
 
-def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Compare X vs Y")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown="# Report\n\nStrong claim [1, 2]. Weak claim [15, 16, 17].\n",
-    )
+def test_report_splits_valid_groups_and_leaves_invalid_literals() -> None:
+    markdown = "# Report\n\nStrong claim [1, 2]. Weak claim [15, 16, 17].\n"
     citations = [
         CitationEntry(
             citation_id=1,
@@ -430,7 +328,7 @@ def test_report_service_splits_valid_groups_and_leaves_invalid_literals() -> Non
         ),
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "Strong claim [1][2]." in rendered
     assert "Weak claim [15, 16, 17]." in rendered
@@ -448,18 +346,13 @@ def test_range_markers_expand_when_live_and_stay_literal_otherwise() -> None:
         )
         for number in range(1, 6)
     ]
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "One outlier disagrees [5]. Most studies agree [2-4]. "
-            "Two more concur [1–2]. Scores run [0–1], and [4-9] names no source."
-        ),
+    markdown = (
+        "# Report\n\n"
+        "One outlier disagrees [5]. Most studies agree [2-4]. "
+        "Two more concur [1–2]. Scores run [0–1], and [4-9] names no source."
     )
 
-    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+    rendered = render_report(markdown, citations)
 
     assert rendered.markdown.splitlines()[2] == (
         "One outlier disagrees [1]. Most studies agree [2][3][4]. "
@@ -474,17 +367,8 @@ def test_range_markers_expand_when_live_and_stay_literal_otherwise() -> None:
     ]
 
 
-def test_report_service_strips_horizontal_rules_but_keeps_setext() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="Compare X vs Y")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\nIntro [1].\n\n---\n\n## Next\n\nSetext Heading\n---\n\nMore [1].\n"
-        ),
-    )
+def test_report_strips_horizontal_rules_but_keeps_setext() -> None:
+    markdown = "# Report\n\nIntro [1].\n\n---\n\n## Next\n\nSetext Heading\n---\n\nMore [1].\n"
     citations = [
         CitationEntry(
             citation_id=1,
@@ -496,7 +380,7 @@ def test_report_service_strips_horizontal_rules_but_keeps_setext() -> None:
         )
     ]
 
-    rendered = service.render(request, draft, citations)
+    rendered = render_report(markdown, citations).markdown
 
     assert "\n\n---\n\n" not in rendered
     assert "Setext Heading\n---" in rendered
@@ -523,16 +407,9 @@ def _single_citation() -> list[CitationEntry]:
     ],
 )
 def test_marker_passes_leave_fenced_code_byte_for_byte(code) -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=f"# Report\n\nClaim [1].\n\n{code}\n",
-    )
+    markdown = f"# Report\n\nClaim [1].\n\n{code}\n"
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert code in rendered
     assert "Claim [1]." in rendered
@@ -558,14 +435,9 @@ def test_marker_passes_leave_fences_in_lists_and_quotes_byte_for_byte(code) -> N
         )
         for number in (1, 2)
     ]
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=f"# Report\n\nClaim [2].\n\n{code}\n",
-    )
+    markdown = f"# Report\n\nClaim [2].\n\n{code}\n"
 
-    rendered = ReportService().render_result(ResearchRequest(query="q"), draft, citations)
+    rendered = render_report(markdown, citations)
 
     assert code in rendered.markdown
     assert "Claim [1]." in rendered.markdown
@@ -573,59 +445,38 @@ def test_marker_passes_leave_fences_in_lists_and_quotes_byte_for_byte(code) -> N
 
 
 def test_marker_passes_leave_inline_code_and_intervals_untouched() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Read `arr[2]` then normalized to the range [0, 1].\n\n"
-            "Claim [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "Read `arr[2]` then normalized to the range [0, 1].\n\n"
+        "Claim [1].\n"
     )
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert "Read `arr[2]` then normalized to the range [0, 1]." in rendered
     assert "Claim [1]." in rendered
 
 
 def test_marker_passes_leave_links_untouched() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
     link = "[manual](https://example.com/p_[2])"
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=f"# Report\n\nSee {link} and [1](https://example.com). Claim [1].\n",
-    )
+    markdown = f"# Report\n\nSee {link} and [1](https://example.com). Claim [1].\n"
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert link in rendered
     assert "[1](https://example.com)" in rendered
 
 
 def test_sources_heading_with_prose_url_keeps_following_sections() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "## Sources\n\n"
-            "See https://example.com for methodology.\n\n"
-            "## Conclusions\n\n"
-            "Done [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "## Sources\n\n"
+        "See https://example.com for methodology.\n\n"
+        "## Conclusions\n\n"
+        "Done [1].\n"
     )
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert "See https://example.com for methodology." in rendered
     assert "## Conclusions" in rendered
@@ -633,24 +484,17 @@ def test_sources_heading_with_prose_url_keeps_following_sections() -> None:
 
 
 def test_bibliography_block_ends_at_next_same_level_heading() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Finding A is supported [1].\n\n"
-            "## Sources\n\n"
-            "[1] model-authored bibliography entry\n"
-            "2. another invented entry\n\n"
-            "## Conclusions\n\n"
-            "Kept [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "Finding A is supported [1].\n\n"
+        "## Sources\n\n"
+        "[1] model-authored bibliography entry\n"
+        "2. another invented entry\n\n"
+        "## Conclusions\n\n"
+        "Kept [1].\n"
     )
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert "model-authored bibliography entry" not in rendered
     assert "another invented entry" not in rendered
@@ -659,52 +503,37 @@ def test_bibliography_block_ends_at_next_same_level_heading() -> None:
 
 
 def test_bulleted_link_bibliography_is_stripped() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Finding A is supported [1].\n\n"
-            "## Sources\n\n"
-            "- [Title](https://a.example/x)\n"
-            "- plain bullet without a link\n"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "Finding A is supported [1].\n\n"
+        "## Sources\n\n"
+        "- [Title](https://a.example/x)\n"
+        "- plain bullet without a link\n"
     )
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert "https://a.example/x" not in rendered
     assert "plain bullet without a link" not in rendered
 
 
 def test_bare_references_heading_ends_at_next_heading() -> None:
-    service = ReportService()
-    request = ResearchRequest(query="q")
-    draft = FinalReportDraft(
-        title="Report",
-        executive_summary="Summary",
-        sections=[],
-        markdown=(
-            "# Report\n\n"
-            "Finding A is supported [1].\n\n"
-            "References\n\n"
-            "[1] model-invented reference\n\n"
-            "## Conclusions\n\n"
-            "Kept [1].\n"
-        ),
+    markdown = (
+        "# Report\n\n"
+        "Finding A is supported [1].\n\n"
+        "References\n\n"
+        "[1] model-invented reference\n\n"
+        "## Conclusions\n\n"
+        "Kept [1].\n"
     )
 
-    rendered = service.render(request, draft, _single_citation())
+    rendered = render_report(markdown, _single_citation()).markdown
 
     assert "model-invented reference" not in rendered
     assert "## Conclusions" in rendered
 
 
-def test_report_service_fenced_table_grouped_provenance_bare_sources_and_reindex() -> None:
-    service = ReportService()
+def test_report_fenced_table_grouped_provenance_bare_sources_and_reindex() -> None:
     citations = [
         CitationEntry(
             citation_id=1,
@@ -737,11 +566,7 @@ def test_report_service_fenced_table_grouped_provenance_bare_sources_and_reindex
         "- [Old](https://old.example)\n\n"
         "Important paragraph kept [2].\n"
     )
-    rendered = service.render_result(
-        ResearchRequest(query="q"),
-        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
-        citations,
-    )
+    rendered = render_report(md, citations)
     assert "x = [99]" in rendered.markdown
     assert "| Sources |" not in rendered.markdown
     assert "| A [1][2] | 95 |" in rendered.markdown
@@ -751,7 +576,6 @@ def test_report_service_fenced_table_grouped_provenance_bare_sources_and_reindex
 
 
 def test_report_strips_out_of_range_references_and_keeps_spacing_and_newlines() -> None:
-    service = ReportService()
     md = (
         "# Report\n\n"
         "First claim [99][1].\n\n"
@@ -763,11 +587,7 @@ def test_report_strips_out_of_range_references_and_keeps_spacing_and_newlines() 
         "## References\n\n"
         "- **[99]** Hallucinated source\n"
     )
-    rendered = service.render_result(
-        ResearchRequest(query="q"),
-        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
-        _single_citation(),
-    )
+    rendered = render_report(md, _single_citation())
     assert "First claim [1]." in rendered.markdown
     assert "[1]\n\n[1]" in rendered.markdown
     assert "| a \\| b [1] | 10 |" in rendered.markdown
@@ -797,12 +617,54 @@ def test_table_en_dash_range_and_quoted_fence_inside_code_fence() -> None:
         "> ```\n"
         "```\n"
     )
-    rendered = ReportService().render_result(
-        ResearchRequest(query="q"),
-        FinalReportDraft(title="R", executive_summary="S", sections=[], markdown=md),
-        citations,
-    )
+    rendered = render_report(md, citations)
     assert "| Source |" not in rendered.markdown
     assert "| A [1][2][3] | 95 |" in rendered.markdown
     assert "> arr[99]" in rendered.markdown
 
+
+def _rendered(markdown: str) -> str:
+    return render_report(markdown, _single_citation()).markdown
+
+
+def test_brackets_inside_link_text_are_not_markers_but_a_linked_marker_is() -> None:
+    rendered = _rendered(
+        "See [RFC [2119] keywords](https://rfc.example) and [[99]](https://x.example) [1]."
+    )
+
+    assert "[RFC [2119] keywords](https://rfc.example)" in rendered
+    assert "[[99]]" not in rendered
+
+
+def test_a_fence_left_open_in_a_quote_ends_with_the_quote() -> None:
+    rendered = _rendered(
+        "> ```\n> code\n\nClaim [99] stands [1].\n\n## Sources\n\n- https://invented.example\n"
+    )
+
+    assert "Claim stands [1]." in rendered
+    assert "invented.example" not in rendered
+
+
+def test_provenance_column_goes_when_a_row_ends_in_an_empty_cell() -> None:
+    rendered = _rendered("| Model | Source | Note |\n|---|---|---|\n| A | [1] ||")
+
+    assert "| Model | Note |\n| --- | --- |\n| A [1] |  |" in rendered
+
+
+def test_bold_sources_heading_with_a_trailing_colon_is_stripped() -> None:
+    rendered = _rendered("Claim [1].\n\n**Sources**:\n\n- https://invented.example\n")
+
+    assert "invented.example" not in rendered
+
+
+def test_angle_brackets_in_a_page_title_survive_markdown_rendering() -> None:
+    citation = _single_citation()[0].model_copy(update={"title": "std::vector<int>"})
+
+    rendered = render_report("Claim [1].", [citation]).markdown
+
+    assert "<int>" in "".join(
+        token.content
+        for block in MarkdownIt().parse(rendered)
+        for token in block.children or []
+        if token.type == "text"
+    )

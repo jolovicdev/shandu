@@ -29,9 +29,6 @@ ENV/
 .coverage.*
 htmlcov/
 
-# Runtime / local app data
-.blackgeorge/
-
 # Local output artifacts
 aisearch.md
 report.md

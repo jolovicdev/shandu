@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shandu"
-version = "4.0.1"
-description = "Open-source deep research agent. Ask a question and LLM agents search the web, read pages and PDFs, score source credibility, and write a cited markdown report. CLI and web GUI, runs locally with any LiteLLM model."
+version = "5.0.0"
+description = "Open-source deep research agent. Ask a question and LLM agents search the web, read pages and PDFs, score source credibility, and write a cited markdown report. CLI and web GUI, runs locally with any model Pydantic AI supports."
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
@@ -22,7 +22,7 @@ keywords = [
   "citations",
   "report-generation",
   "llm",
-  "litellm",
+  "pydantic-ai",
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -34,7 +34,7 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence"
 ]
 dependencies = [
-  "blackgeorge==1.3.2",
+  "pydantic-ai-slim[anthropic,google,groq,mistral,openai,openrouter]>=2.83.0,<3",
   "click>=8.1.7",
   "rich>=14.0.0",
   "gradio>=6.0.0",
@@ -43,7 +43,7 @@ dependencies = [
   "chardet>=5.2,<6",
   "lxml>=5.3.0",
   "ddgs>=9.0.0",
-  "pydantic>=2.8.0",
+  "pydantic>=2.12.0",
   "python-dotenv>=1.0.1",
   "trafilatura>=2.0.0",
   "readability-lxml>=0.8.4.1",

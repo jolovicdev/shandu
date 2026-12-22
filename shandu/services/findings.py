@@ -12,11 +12,12 @@ from ..contracts import (
     ResearchBrief,
     SubQuestionCoverage,
 )
+from .normalize import normalize_host
 
 # A page at or above this credibility counts toward coverage; it admits
 # technical references, journalism, and better, and keeps blogs, forums,
 # and marketing out.
-_CREDIBLE = 0.6
+CREDIBLE = 0.6
 # Two claims whose word sets overlap this much state the same fact.
 _SAME_CLAIM_OVERLAP = 0.8
 _WORD = re.compile(r"[^\W_]+(?:\.[0-9]+)?")
@@ -84,34 +85,38 @@ def verified_claims(
     return kept
 
 
+def _same_wording(words: list[str], known: list[str]) -> bool:
+    shared = set(words) & set(known)
+    if len(shared) < _SAME_CLAIM_OVERLAP * len({*words, *known}) or not shared:
+        return False
+    # "A beats B" and "B beats A" share every word and say opposite things.
+    return [word for word in words if word in shared] == [word for word in known if word in shared]
+
+
 def build_findings(evidence: Iterable[EvidenceRecord]) -> list[Finding]:
     """Merge claims across pages into one finding per distinct statement."""
     findings: list[Finding] = []
-    signatures: list[tuple[frozenset[str], tuple[str, ...], bool]] = []
+    signatures: list[tuple[list[str], list[str], bool]] = []
     for record in evidence:
         confidence = record.credibility_score if record.credibility_score is not None else 0.4
-        site = _site_key(record) if (record.domain or record.final_url or record.requested_url) else ""
+        site = _site_key(record)
         for claim in record.claims:
-            claim_words = frozenset(_WORD.findall(claim.statement.casefold()))
-            claim_nums = tuple(_SIGNED_NUMBER.findall(claim.statement))
-            claim_negated = bool(_NEGATION.search(claim.statement))
+            words = _WORD.findall(claim.statement.casefold())
+            numbers = _SIGNED_NUMBER.findall(claim.statement)
+            negated = bool(_NEGATION.search(claim.statement))
             match = next(
                 (
                     index
-                    for index, (existing_words, existing_nums, existing_negated) in enumerate(
-                        signatures
-                    )
-                    if claim_words
-                    and claim_nums == existing_nums
-                    and claim_negated == existing_negated
-                    and len(claim_words & existing_words) / len(claim_words | existing_words)
-                    >= _SAME_CLAIM_OVERLAP
+                    for index, (known, known_numbers, known_negated) in enumerate(signatures)
+                    if numbers == known_numbers
+                    and negated == known_negated
+                    and _same_wording(words, known)
                 ),
                 None,
             )
             if match is None:
                 findings.append(Finding(statement=claim.statement))
-                signatures.append((claim_words, claim_nums, claim_negated))
+                signatures.append((words, numbers, negated))
                 match = len(findings) - 1
             finding = findings[match]
             if record.evidence_id not in finding.evidence_ids:
@@ -128,16 +133,14 @@ def build_findings(evidence: Iterable[EvidenceRecord]) -> list[Finding]:
 
 def _site_key(record: EvidenceRecord) -> str:
     for raw in (record.final_url, record.requested_url):
-        if not raw:
-            continue
         try:
-            host = (urlsplit(raw).hostname or "").lower().rstrip(".").removeprefix("www.")
+            host = normalize_host(urlsplit(raw or "").hostname or "")
         except ValueError:
-            host = ""
+            continue
         if host:
             return host
     if record.domain:
-        return record.domain.split(":", 1)[0].lower().rstrip(".").removeprefix("www.")
+        return normalize_host(record.domain.split(":", 1)[0])
     return record.requested_url
 
 
@@ -160,7 +163,7 @@ _HOSTING_PLATFORMS = frozenset(
 )
 
 
-def _organization(site: str) -> str:
+def organization(site: str) -> str:
     """The registrable domain behind a host, so that one organization's
     subdomains (an article's PubMed abstract and its PMC full text, a site's
     mobile pages) count as one source."""
@@ -184,7 +187,7 @@ def coverage_matrix(
     credibility = {
         record.evidence_id: record.credibility_score or 0.0 for record in evidence
     }
-    domains = {record.evidence_id: _organization(_site_key(record)) for record in evidence}
+    domains = {record.evidence_id: organization(_site_key(record)) for record in evidence}
     matrix: list[SubQuestionCoverage] = []
     for index, question in enumerate(brief.sub_questions, start=1):
         supporting = [finding for finding in findings if index in finding.sub_questions]
@@ -192,7 +195,7 @@ def coverage_matrix(
             domains[evidence_id]
             for finding in supporting
             for evidence_id in finding.evidence_ids
-            if credibility.get(evidence_id, 0.0) >= _CREDIBLE
+            if credibility.get(evidence_id, 0.0) >= CREDIBLE
         }
         strength: Literal["none", "weak", "moderate", "strong"]
         if not supporting:

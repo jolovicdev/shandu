@@ -1,148 +1,94 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import threading
+from collections.abc import Coroutine
 from concurrent.futures import Future
+from functools import cache
 from typing import Any
 
 
-class AsyncRunner:
+class Submission(Future[Any]):
+    """The result of a coroutine running on another thread's loop."""
+
     def __init__(self) -> None:
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
-        self._ready = threading.Event()
-        self._lock = threading.Lock()
+        super().__init__()
+        # Set once the coroutine's own cleanup has run, which a cancelled
+        # future does not wait for.
+        self.finished = threading.Event()
 
-    def _start(self) -> None:
-        with self._lock:
-            if self._thread is not None:
+
+class AsyncRunner:
+    """An event loop on a background thread, for callers that are not async."""
+
+    def __init__(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._thread.start()
+
+    def submit(self, coroutine: Coroutine[Any, Any, Any]) -> Submission:
+        submission = Submission()
+
+        def finish(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                submission.cancel()
+            else:
+                error = task.exception()
+                if submission.set_running_or_notify_cancel():
+                    if error is not None:
+                        submission.set_exception(error)
+                    else:
+                        submission.set_result(task.result())
+            submission.finished.set()
+
+        def start() -> None:
+            if submission.cancelled():
+                coroutine.close()
+                submission.finished.set()
                 return
+            try:
+                task = self._loop.create_task(coroutine)
+            except Exception as exc:
+                # Nothing else would end the caller's wait.
+                if submission.set_running_or_notify_cancel():
+                    submission.set_exception(exc)
+                submission.finished.set()
+                return
+            task.add_done_callback(finish)
+            submission.add_done_callback(
+                lambda done: done.cancelled() and self._loop.call_soon_threadsafe(task.cancel)
+            )
 
-            def runner() -> None:
-                loop: asyncio.AbstractEventLoop | None = None
-                try:
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    self._loop = loop
-                finally:
-                    self._ready.set()
-                if loop is not None:
-                    loop.run_forever()
-
-            self._thread = threading.Thread(target=runner, daemon=True)
-            self._thread.start()
-
-    def submit(self, awaitable: Any) -> Future[Any]:
-        try:
-            self._start()
-            self._ready.wait()
-            loop = self._loop
-            if loop is None:
-                raise RuntimeError("Async runner loop is not initialized")
-            done = threading.Event()
-            future: Future[Any] = Future()
-            setattr(future, "_shandu_done", done)
-
-            def _schedule() -> None:
-                if future.cancelled():
-                    close = getattr(awaitable, "close", None)
-                    if callable(close):
-                        close()
-                    done.set()
-                    return
-                try:
-                    task = asyncio.ensure_future(awaitable, loop=loop)
-                except BaseException as exc:
-                    close = getattr(awaitable, "close", None)
-                    if callable(close):
-                        close()
-                    try:
-                        if not future.done():
-                            future.set_exception(exc)
-                    except concurrent.futures.InvalidStateError:
-                        pass
-                    finally:
-                        done.set()
-                    return
-
-                def _on_task_done(finished: asyncio.Future[Any]) -> None:
-                    try:
-                        # Always retrieve any task exception so cancellation
-                        # racing a failure never logs an unretrieved exception.
-                        exc = None if finished.cancelled() else finished.exception()
-                        if future.done():
-                            return
-                        if finished.cancelled():
-                            future.cancel()
-                        else:
-                            try:
-                                if exc is not None:
-                                    future.set_exception(exc)
-                                else:
-                                    future.set_result(finished.result())
-                            except concurrent.futures.InvalidStateError:
-                                # The caller cancelled after the check above;
-                                # its cancellation stands.
-                                pass
-                    finally:
-                        done.set()
-
-                task.add_done_callback(_on_task_done)
-
-                def _on_future_done(resolved: Future[Any]) -> None:
-                    if resolved.cancelled():
-                        loop.call_soon_threadsafe(task.cancel)
-
-                future.add_done_callback(_on_future_done)
-
-            loop.call_soon_threadsafe(_schedule)
-            return future
-        except BaseException:
-            close = getattr(awaitable, "close", None)
-            if callable(close):
-                close()
-            raise
+        self._loop.call_soon_threadsafe(start)
+        return submission
 
     @staticmethod
-    def cancel_and_wait(future: Future[Any], timeout: float = 5.0) -> None:
-        """Cancel a submitted future and wait for its coroutine cleanup to run."""
-        future.cancel()
-        done = getattr(future, "_shandu_done", None)
-        if isinstance(done, threading.Event):
-            done.wait(timeout=timeout)
-        else:
-            try:
-                future.result(timeout=timeout)
-            except (
-                concurrent.futures.CancelledError,
-                concurrent.futures.TimeoutError,
-                Exception,
-            ):
-                pass
+    def cancel_and_wait(submission: Submission, timeout: float = 5.0) -> None:
+        """Cancel a coroutine and wait for its cleanup to run."""
+        submission.cancel()
+        submission.finished.wait(timeout)
 
-    def run(self, awaitable: Any) -> Any:
+    def run(self, coroutine: Coroutine[Any, Any, Any]) -> Any:
         if threading.current_thread() is self._thread:
-            close = getattr(awaitable, "close", None)
-            if callable(close):
-                close()
+            coroutine.close()
             raise RuntimeError("AsyncRunner.run() cannot be called from its own event loop thread")
-        future = self.submit(awaitable)
+        submission = self.submit(coroutine)
         try:
-            return future.result()
+            return submission.result()
         except BaseException:
-            self.cancel_and_wait(future)
+            self.cancel_and_wait(submission)
             raise
 
 
-_runner: AsyncRunner | None = None
-_runner_lock = threading.Lock()
+@cache
+def _shared_runner() -> AsyncRunner:
+    return AsyncRunner()
+
+
+# ``cache`` alone lets threads that miss it together each start a loop.
+_shared_runner_lock = threading.Lock()
 
 
 def get_async_runner() -> AsyncRunner:
-    global _runner
-    if _runner is None:
-        with _runner_lock:
-            if _runner is None:
-                _runner = AsyncRunner()
-    return _runner
+    with _shared_runner_lock:
+        return _shared_runner()

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .services.normalize import normalize_host
 
 SourceClass = Literal[
     "primary",
@@ -41,6 +43,12 @@ QualityFlag = Literal[
 # "auto" sizes a report to its evidence; the other levels also cap its length.
 ReportLength = Literal["auto", "concise", "standard", "high"]
 ResearchDepth = Literal["quick", "standard", "deep", "max"]
+# How long a quick answer runs.
+DetailLevel = Literal["concise", "standard", "high"]
+DepthPolicy = Literal["adaptive", "fixed"]
+EventStage = Literal[
+    "bootstrap", "plan", "search", "synthesize", "cite", "report", "complete", "error"
+]
 
 
 # Research depth presets. A request that names a depth takes the preset's
@@ -86,7 +94,7 @@ class ResearchRequest(BaseModel):
     max_iterations: int = Field(default=2, ge=1, le=8)
     parallelism: int = Field(default=3, ge=1, le=8)
     detail_level: ReportLength = "auto"
-    depth_policy: Literal["adaptive", "fixed"] = "adaptive"
+    depth_policy: DepthPolicy = "adaptive"
     max_results_per_query: int = Field(default=8, ge=1, le=20)
     max_pages_per_task: int = Field(default=6, ge=1, le=10)
     # Answers the user gave to clarifying questions, one "question answer"
@@ -116,6 +124,17 @@ class ResearchRequest(BaseModel):
             return {**DEPTH_PRESETS.get(depth, {}), **data}
         return data
 
+    def filters_nothing_passes(self) -> str | None:
+        """Why no page can pass the site and date filters, if none can."""
+        if self.include_domains and all(
+            f".{site}".endswith(tuple(f".{skipped}" for skipped in self.exclude_domains))
+            for site in self.include_domains
+        ):
+            return "the sites to use are also the sites to skip."
+        if self.since and self.since > date.today():
+            return "the day pages must be dated since is in the future."
+        return None
+
     @field_validator("query")
     @classmethod
     def _asks_something(cls, query: str) -> str:
@@ -135,13 +154,7 @@ class ResearchRequest(BaseModel):
             except ValueError:
                 host = ""
             # A site's subdomains match it anyway, so a wildcard adds nothing.
-            host = host.removeprefix("*.").rstrip(".")
-            if host and not host.isascii():
-                try:
-                    host = host.encode("idna").decode("ascii").rstrip(".")
-                except UnicodeError:
-                    host = ""
-            host = host.removeprefix("www.")
+            host = normalize_host(host.removeprefix("*."))
             if not _SITE_NAME.fullmatch(host):
                 raise ValueError(f"{domain!r} is not a site name; give one like nature.com")
             if host not in hosts:
@@ -152,6 +165,8 @@ class ResearchRequest(BaseModel):
 class ResearchBrief(BaseModel):
     scope: str
     sub_questions: list[str] = Field(default_factory=list)
+    # A few words for each sub-question, for people following the run.
+    labels: list[str] = Field(default_factory=list)
     time_window: str | None = None
     region: str | None = None
     source_types: list[str] = Field(default_factory=list)
@@ -201,15 +216,11 @@ class EvidenceRecord(BaseModel):
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     fetched_at: datetime | None = None
     published_at: str | None = None
-    source_type: str | None = None
-    extraction_method: str = ""
-    relevance_score: float | None = None
     credibility_score: float | None = None
     source_class: SourceClass | None = None
     quality_flags: list[QualityFlag] = Field(default_factory=list)
     claims: list[Claim] = Field(default_factory=list)
     fetch_error: str | None = None
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class Finding(BaseModel):
@@ -254,7 +265,6 @@ class CoverageAssessment(BaseModel):
     open_question_severity: float = Field(default=0.5, ge=0.0, le=1.0)
     contradiction_count: int = Field(default=0, ge=0)
     recency_score: float = Field(default=0.5, ge=0.0, le=1.0)
-    should_continue: bool = True
 
 
 class IterationSynthesis(BaseModel):
@@ -267,18 +277,6 @@ class IterationSynthesis(BaseModel):
     # 1-based indices of brief sub-questions the evidence does not yet answer.
     open_sub_questions: list[int] = Field(default_factory=list)
     coverage_matrix: list[SubQuestionCoverage] = Field(default_factory=list)
-
-
-class ReportSection(BaseModel):
-    heading: str
-    content: str
-
-
-class FinalReportDraft(BaseModel):
-    title: str
-    executive_summary: str
-    sections: list[ReportSection] = Field(default_factory=list)
-    markdown: str | None = None
 
 
 class AISearchSource(BaseModel):
@@ -296,16 +294,7 @@ class AISearchResult(BaseModel):
 
 
 class RunEvent(BaseModel):
-    stage: Literal[
-        "bootstrap",
-        "plan",
-        "search",
-        "synthesize",
-        "cite",
-        "report",
-        "complete",
-        "error",
-    ]
+    stage: EventStage
     message: str
     iteration: int | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)

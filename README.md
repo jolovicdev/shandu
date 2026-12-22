@@ -2,17 +2,20 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4b5563?style=flat-square)](LICENSE)
-[![LiteLLM](https://img.shields.io/badge/models-LiteLLM-b45309?style=flat-square)](https://docs.litellm.ai/)
+[![Pydantic AI](https://img.shields.io/badge/built%20on-Pydantic%20AI-e520e9?style=flat-square)](https://pydantic.dev/docs/ai/)
 
 Local deep research agent for the terminal and browser. Give it a question and it breaks it into sub-questions, searches the web and scholarly indexes in parallel, reads full pages and PDFs, scores source credibility, writes a report sized to the evidence, and audits every cited sentence against the underlying text.
 
-Runs locally on [BlackGeorge](https://github.com/jolovicdev/blackgeorge) with any model [LiteLLM](https://docs.litellm.ai/) supports.
+Runs on your machine, built on [Pydantic AI](https://pydantic.dev/docs/ai/), with any model it supports: OpenAI, Anthropic, Google, DeepSeek, Mistral, Groq, OpenRouter, local Ollama models, and more.
 
-![Finished Speculative Decoding report in the Shandu web GUI](assets/report.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/report-dark.png">
+  <img alt="A finished report in the Shandu web GUI" src="assets/report.png">
+</picture>
 
 ## Example reports
 
-Unedited reports from `deepseek/deepseek-flash` (non-thinking mode), with citation audit counts from each run:
+Unedited reports from Shandu 4 on DeepSeek Flash (non-thinking mode), with citation audit counts from each run:
 
 | Report | Depth | Sources | Citation audit | Cost |
 |---|---|---|---|---|
@@ -34,7 +37,7 @@ pipx install shandu
 pipx install "git+https://github.com/jolovicdev/shandu.git@main"
 ```
 
-The default model is `deepseek/deepseek-flash`. Grab a key from [platform.deepseek.com](https://platform.deepseek.com) and export it:
+The default model is `deepseek:deepseek-flash`. Grab a key from [platform.deepseek.com](https://platform.deepseek.com) and export it:
 
 ```bash
 export DEEPSEEK_API_KEY=your-key
@@ -47,7 +50,7 @@ shandu run "How does HTTP/3 over QUIC compare to HTTP/2 over TCP?"
 shandu gui
 ```
 
-To use another provider, set `SHANDU_MODEL` to its LiteLLM name (for example `anthropic/claude-sonnet-5.5`, `openai/gpt-6.2-astra`, or `openrouter/deepseek/deepseek-v4-flash`) and export that provider's key variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, etc.). You can also run `shandu configure` to save defaults to `~/.shandu/config.json`, and `shandu info` to see what is active.
+To use another model, name it as `provider:model` (`anthropic:claude-sonnet-5-6`, `openai:gpt-5.6-luna`, `openrouter:deepseek/deepseek-v4-flash`, `ollama:qwen3`) in `SHANDU_MODEL` and export that provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`). `shandu configure` saves a model and its key to `~/.shandu/config.json`, and `shandu info` shows what is in use. Bedrock, Cohere, Hugging Face, and xAI need their SDK installed beside Shandu, for example `pipx inject shandu "pydantic-ai-slim[bedrock]"`.
 
 ## Why it works this way
 
@@ -58,7 +61,7 @@ Most research tools either dump raw search snippets into one prompt or force eve
 3. **Quote and credibility checks**: every page is classified (peer-reviewed, official, journalism, vendor, blog, etc.) and scored. Claims must include verbatim quotes; any quote not found on the page is dropped in code.
 4. **Coverage-driven loop**: code scores each sub-question by how many independent credible sites support it. The loop stops once coverage is strong, an iteration adds no new findings or credible sources, or the budget runs out.
 5. **Dynamic reports**: under the default `--detail-level auto`, the outline and length follow the question and the evidence (under 300 words per cited source, floor 400). A narrow factual query stays short instead of getting padded with filler sections; a dense technical or clinical survey expands with comparison tables and caveats.
-6. **Post-write citation audit**: an auditor checks every cited sentence, bullet, and table row against the actual evidence behind each `[n]` marker and strips citations the source does not support.
+6. **Post-write citation audit**: an auditor checks every cited sentence, bullet, and table row against the actual evidence behind each `[n]` marker and strips citations the source does not support, marking a claim left without one "(unverified)".
 
 ## Web GUI
 
@@ -66,17 +69,17 @@ Most research tools either dump raw search snippets into one prompt or force eve
 shandu gui
 ```
 
-Open `http://127.0.0.1:7860`, type a question, and click **Research**. While a run executes, the Activity panel streams live events on the left and active subagent cards on the right. Clicking **Stop** halts cleanly and keeps everything gathered so far so you can resume it from the CLI.
+Open `http://127.0.0.1:7860`, type a question, and click **Research**. The page then shows one thing at a time.
 
-![Live research run in progress showing Events and Subagents](assets/main.png)
+While a run works, you follow a checklist of what your question breaks down into. A circle turns while its part is being researched, fills by half when one credible site answers it, and is checked off when a second, independent one does. Writing the report and checking its citations come last.
 
-Open **Options** under the question to override depth, researcher mode, report length, USD cap, site allow/deny lists, publication start date, or citation auditing for a single run. Open **Settings** on the right to save your default model, API key, and orchestration limits. Recent runs sit right below the composer and open in one click (or in another tab without queuing behind an active run).
+![A run in progress: the question and the checklist of its parts](assets/main.png)
 
-![Web GUI Options drawer and Settings sidebar](assets/options-settings.png)
+When it is done, only the report is left, with its contents beside it. Each `[n]` names its source on hover and jumps to its reference. **Details**, under the report, holds the cost, how well each part is settled, the subagents, and the log.
 
-Both light and dark themes follow your system preference (or `?__theme=light` / `?__theme=dark`). Reports render with clickable contents links, comparison tables, fenced code blocks, and inline `[n]` links that jump straight to the reference entry.
+**Stop** ends a run and keeps every finished round of research; **Continue this run** picks it up from there, right away or later from **Recent questions**, where a run you left is marked "Not finished". **Options**, under the question, sets the depth, researcher, report length, budget, sites, and dates for one run. **Settings** holds the model, its key, and the defaults. The page follows your system's light or dark theme, or `?__theme=dark` in the address.
 
-![Dark mode rendered report with comparison table and inline citations](assets/report-dark.png)
+![The options of a run and the settings panel](assets/options-settings.png)
 
 To share a temporary public link, protect it with a password so strangers cannot spend your API key:
 
@@ -86,13 +89,11 @@ shandu gui --share --auth user:pass
 
 ## Terminal UI and CLI
 
-In a color UTF-8 terminal, `shandu` opens with a short tricolor flag animation (`SHANDU_NO_INTRO=1` turns it off) and renders a live progress block underneath the scrolling event log showing the current iteration, stage tracker, active subagents, pages read, and model calls. When the run finishes, the progress block clears, the report prints (or writes to `--output`), and a compact summary prints the evidence counts, citation audit tally, token usage, cost, and sources.
+In a terminal, a run shows the same checklist, redrawn in place with what is being read, the cost so far, and the time. When it ends, the report prints (or goes to `--output`), followed by how well each part is settled, the citation checks, the cost, and the sources. Written to a file or a pipe, the output is one line per event instead.
 
-![Terminal run mid-research with tricolor lockup, event log, and live progress block](assets/cli.png)
+![A run in the terminal with its checklist](assets/cli.png)
 
-Every run is persisted live to `~/.shandu/storage/runs/<run_id>/`, so you can inspect past runs, resume a stopped run from its last completed iteration, or rewrite a report with a different model or length without searching again. Run commands accept any unique ID prefix (such as the 8 characters printed by `shandu list`).
-
-![Terminal output of shandu list and shandu inspect](assets/cli-runs.png)
+`Ctrl+C` stops a run and keeps its progress for `shandu resume`. A short tricolor animation opens a run; `SHANDU_NO_INTRO=1` turns it off.
 
 ### Run options
 
@@ -109,7 +110,7 @@ Every run is persisted live to `~/.shandu/storage/runs/<run_id>/`, so you can in
 | `--no-audit` | Skip post-write citation verification. |
 | `--output PATH` | Write the markdown report to a file instead of printing it. |
 | `--json-output` | Emit the full result payload as clean JSON. |
-| `--verbose` | Show raw event metrics in the stream. |
+| `--verbose` | Print every event with its raw metrics above the checklist. |
 
 `shandu run --help` lists every flag, including individual budget overrides (`--max-iterations`, `--parallelism`, `--max-results-per-query`, `--max-pages-per-task`).
 
@@ -134,14 +135,16 @@ Every run is persisted live to `~/.shandu/storage/runs/<run_id>/`, so you can in
 | `shandu report <run_id>` | Rewrite a report from stored evidence with no new searches (`--detail-level`, `--model`, `--no-audit`). |
 | `shandu resume <run_id>` | Continue a stopped or failed run after its last completed iteration. |
 | `shandu inspect <run_id>` | Show run status, timestamps, event count, evidence, and source counts. |
-| `shandu aisearch "question"` | Single-round search and short cited answer for quick lookups. |
-| `shandu clean` | Remove runtime caches while keeping stored runs (`--all` deletes runs too). |
+| `shandu aisearch "question"` | One search, a few pages, and a short answer with citations. |
+| `shandu delete <run_id>...` | Delete stored runs and their reports (`--all` for every run). |
+
+![Stored runs and a run's summary in the terminal](assets/cli-runs.png)
 
 ## Source credibility and citation auditing
 
 Every scraped page goes through layered extraction (`trafilatura`, `readability-lxml`, `BeautifulSoup`) plus parsers for PDF, DOCX, XLSX, CSV, and plain text, with SSRF checks, per-domain rate limits, and detection for paywalls, captchas, and empty JS shells.
 
-Before writing, `CitationAgent` filters low-credibility pages out of the reference list and merges duplicate copies of the same work (HTML + PDF, DOI + publisher page, arXiv abstract + full text, or identical long titles across hosts) while keeping distinct DOIs and arXiv IDs separate. After writing, `CitationAuditor` verifies every cited sentence, bullet, and table row against the actual extracted text and verified quotes behind each marker, removing unsupported markers cleanly.
+Before writing, Shandu filters low-credibility pages out of the reference list and merges duplicate copies of the same work (HTML + PDF, DOI + publisher page, arXiv abstract + full text, or identical long titles across hosts) while keeping distinct DOIs and arXiv IDs separate. After writing, an auditor checks every cited sentence, bullet, and table row against the actual extracted text and verified quotes behind each marker, and removes the markers their source does not support.
 
 ![Inline citation markers and linked References section](assets/citations.png)
 
@@ -171,11 +174,11 @@ Settings can come from environment variables, a local `.env` file, or `~/.shandu
 
 | Variable | Purpose |
 |---|---|
-| `SHANDU_MODEL` | Default model for all roles (`deepseek/deepseek-flash`). |
+| `SHANDU_MODEL` | Default model for all roles (`deepseek:deepseek-flash`). |
 | `SHANDU_MODEL_PLANNER`, `_RESEARCHER`, `_EXTRACTOR`, `_SYNTHESIZER`, `_WRITER`, `_AUDITOR` | Override a single role. Extraction makes most of the calls, so pairing a cheap extractor with a stronger writer cuts cost fast. |
-| `SHANDU_API_KEY_ENV`, `SHANDU_API_KEY` | Override the provider key variable name, or supply a key directly. |
+| `SHANDU_API_KEY` | A key for the default model's provider, used when the provider's own variable is unset. |
 | `SHANDU_TEMPERATURE`, `SHANDU_MAX_TOKENS` | Sampling temperature (default `0.2`) and output cap (default `32768`). |
-| `SHANDU_STORAGE_DIR` | Run and cache directory (default `~/.shandu/storage`). |
+| `SHANDU_STORAGE_DIR` | Where runs are stored (default `~/.shandu/storage`). |
 | `SHANDU_SEARCH_BACKEND` | `ddgs` (default), or an API backend: `tavily` (`TAVILY_API_KEY`), `brave` (`BRAVE_API_KEY`), `exa` (`EXA_API_KEY`), or `searxng` (`SEARXNG_URL` with JSON enabled). Falls back to `ddgs` if unset. |
 | `OPENALEX_API_KEY`, `NCBI_API_KEY` | Optional keys to raise OpenAlex and PubMed rate limits during scholarly search. |
 | `SHANDU_PROXY` | Optional HTTP/HTTPS proxy for page fetches. |

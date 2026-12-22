@@ -1,102 +1,96 @@
+"""Text from a person, a model, or the web is printed, never read as Rich markup."""
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 from rich.console import Console
-from rich.text import Text
 
 from shandu.contracts import (
     AISearchResult,
     AISearchSource,
     CitationEntry,
+    IterationSynthesis,
+    ResearchBrief,
     ResearchRequest,
     ResearchRunResult,
     RunEvent,
+    SubQuestionCoverage,
 )
-from shandu.ui.rich_frontend import ShanduUI
+from shandu.ui.rich_frontend import RunSnapshot, ShanduUI
 
 POISON = "Explain [/notopen] and [bold]this[/]"
 
 
-def _ui(width: int = 160) -> tuple[ShanduUI, Console]:
-    console = Console(record=True, width=width)
-    return ShanduUI(console=console), console
+def shown(*renderables_of) -> str:
+    console = Console(record=True, width=160)
+    ui = ShanduUI(console=console)
+    for renderable_of in renderables_of:
+        console.print(renderable_of(ui))
+    return console.export_text()
 
 
-def test_event_line_escapes_markup_in_external_fields() -> None:
-    ui, _ = _ui()
-    snapshot = ui.new_snapshot(ResearchRequest(query="q"), model="m")
-    event = RunEvent(
+def test_a_run_in_progress_prints_markup_as_text() -> None:
+    snapshot = RunSnapshot(ResearchRequest(query=POISON), POISON)
+    brief = RunEvent(
+        stage="plan", message="brief", payload={"sub_questions": ["q"], "labels": [POISON]}
+    )
+    step = RunEvent(
         stage="search",
         message=POISON,
-        iteration=0,
-        metrics={"trace_type": POISON, "query": POISON, "hits": 3},
-        payload={"task_id": POISON, "query": POISON, "url": POISON},
+        metrics={"trace_type": "query_started", "query": POISON},
+        payload={"task_id": POISON, "url": POISON},
     )
+    snapshot.apply(brief)
+    snapshot.apply(step)
 
-    line = ui.event_line(event, snapshot, verbose=True)
+    card = shown(lambda ui: ui.progress(snapshot))
+    line = shown(lambda ui: ui.event_line(step, snapshot, verbose=True))
+    detail = shown(lambda ui: ui.recap(snapshot))
 
-    assert isinstance(line, Text)
-    assert "[/notopen]" in line.plain
-
-
-def test_recap_renders_markup_in_events() -> None:
-    ui, console = _ui()
-    snapshot = ui.new_snapshot(ResearchRequest(query=POISON), model="m")
-    snapshot.apply(
-        RunEvent(
-            stage="search",
-            message=POISON,
-            iteration=0,
-            metrics={"trace_type": POISON, "query": POISON},
-            payload={"task_id": POISON, "query": POISON, "url": POISON},
-        )
-    )
-
-    console.print(ui.recap(snapshot))
-
-    assert "[/notopen]" in console.export_text()
+    assert card.count(POISON) == 2
+    assert "[/notopen]" in line and POISON in detail
 
 
-def test_result_and_source_views_escape_web_text() -> None:
-    ui, console = _ui()
+def test_stored_and_web_text_prints_markup_as_text() -> None:
     result = ResearchRunResult(
         run_id="run-1",
         request=ResearchRequest(query="q"),
+        brief=ResearchBrief(scope="s", sub_questions=["q"], labels=[POISON]),
         report_markdown="# R",
         citations=[
             CitationEntry(
-                citation_id=1,
-                evidence_ids=["e1"],
-                url="https://example.com",
-                title=POISON,
-                publisher=POISON,
-                accessed_at=datetime.now(timezone.utc).date().isoformat(),
+                citation_id=1, url=POISON, title=POISON, publisher="p[/]", accessed_at="2026-01-01"
             )
         ],
-        evidence=[],
-        iteration_summaries=[],
-        run_stats={"iterations": 1},
-    )
-    ai_result = AISearchResult(
-        query="q",
-        answer_markdown="# A",
-        sources=[
-            AISearchSource(title=POISON, url=POISON, snippet="s", text_excerpt="t")
+        iteration_summaries=[
+            IterationSynthesis(
+                summary="s",
+                coverage_matrix=[SubQuestionCoverage(index=1, question="q", strength="none")],
+            )
         ],
     )
+    answer = AISearchResult(
+        query="q",
+        answer_markdown="",
+        sources=[AISearchSource(title=POISON, url=POISON, snippet="")],
+    )
+    inspection = {
+        "run_id": POISON,
+        "status": POISON,
+        "created_at": POISON,
+        "updated_at": "",
+        "run_stats": {},
+        "events": [],
+    }
 
-    console.print(ui.result_summary(result))
-    console.print(ui.sources(ai_result))
-    console.print(ui.inspect_summary({"run_id": POISON, "status": POISON}))
-    console.print(ui.warning(POISON))
+    for view in (
+        lambda ui: ui.result_summary(result),
+        lambda ui: ui.sources(answer),
+        lambda ui: ui.inspect_summary(inspection),
+        lambda ui: ui.header(POISON, [POISON]),
+        lambda ui: ui.warning(POISON),
+    ):
+        assert POISON in shown(view)
 
-    assert "[/notopen]" in console.export_text()
 
-
-def test_query_echo_escapes_markup() -> None:
-    ui, console = _ui()
-
-    console.print(ui.header(POISON, [POISON]))
-
-    assert "[/notopen]" in console.export_text()
+def test_colons_in_web_text_are_not_turned_into_emoji() -> None:
+    assert "1:100:1" in shown(lambda ui: ui.key_values("Run", [("query", "a 1:100:1 mix")]))

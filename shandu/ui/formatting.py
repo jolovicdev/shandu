@@ -24,6 +24,10 @@ FETCH_ERRORS: dict[str, str] = {
     "non_text_content": "not text",
 }
 
+# Trace events that announce a query, scrape or page read. The completion
+# carries the same query or URL and the result.
+START_TRACES = frozenset({"query_started", "scrape_started", "extract_started"})
+
 METRIC_LABELS: dict[str, str] = {
     "sub_questions": "sub-questions",
     "tasks": "subagents",
@@ -44,6 +48,11 @@ def audit_summary(counts: object) -> str:
     return " · ".join(
         f"{counts[key]} {label}" for key, label in _AUDIT_LABELS.items() if counts.get(key)
     )
+
+
+def format_cost(amount: float, partial: object = False) -> str:
+    """Dollars, with a "+" when some model calls reported no price."""
+    return (f"${amount:.2f}" if amount >= 1 else f"${amount:.4f}") + ("+" if partial else "")
 
 
 def metric_text(metrics: dict[str, Any], citations_label: str = "sources") -> str:

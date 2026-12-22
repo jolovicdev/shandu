@@ -1,130 +1,199 @@
 from __future__ import annotations
 
-from shandu.ui.gradio import settings
+import json
+import os
+from pathlib import Path
 
+import gradio as gr
+import pytest
 
-def _isolate_config(monkeypatch) -> dict[tuple[str, str], object]:
-    store: dict[tuple[str, str], object] = {}
-    monkeypatch.setattr(
-        settings.config, "get", lambda section, key, default=None: store.get((section, key), default)
-    )
-    monkeypatch.setattr(
-        settings.config, "set", lambda section, key, value: store.__setitem__((section, key), value)
-    )
-    monkeypatch.setattr(settings.config, "save", lambda: None)
-    monkeypatch.setattr(settings.config, "apply_provider_api_key", lambda: None)
-    return store
+from shandu.config import Config, config
+from shandu.runtime.models import api_key
+from shandu.ui.gradio import actions, settings
 
-
-_ARGS = {
-    "model": "deepseek/deepseek-v4-flash",
-    "api_key_env": "DEEPSEEK_API_KEY",
+_FORM = {
+    "model": "deepseek:deepseek-flash",
     "api_key_value": "",
     "temperature": 0.2,
     "max_tokens": 32768,
     "max_iterations": 2,
     "parallelism": 3,
-    "detail_level": "high",
+    "detail_level": "auto",
     "depth_policy": "adaptive",
     "max_results_per_query": 8,
     "max_pages_per_task": 6,
 }
 
 
-def test_save_configuration_resets_runtime_only_when_runtime_values_change(
-    monkeypatch,
-) -> None:
-    _isolate_config(monkeypatch)
-    resets: list[int] = []
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: resets.append(1))
-
-    settings.save_configuration(**_ARGS)
-    assert len(resets) == 1
-
-    settings.save_configuration(**_ARGS)
-    assert len(resets) == 1
-
-    settings.save_configuration(**{**_ARGS, "temperature": 0.7})
-    assert len(resets) == 2
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch) -> Path:
+    for name in list(os.environ):
+        if name.startswith("SHANDU_") or name.endswith("_API_KEY"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(config, "__dict__", vars(Config()))
+    return tmp_path
 
 
-def test_save_configuration_ignores_orchestration_only_changes(monkeypatch) -> None:
-    _isolate_config(monkeypatch)
-    resets: list[int] = []
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: resets.append(1))
-
-    settings.save_configuration(**_ARGS)
-    settings.save_configuration(**{**_ARGS, "parallelism": 6, "max_iterations": 4})
-
-    assert len(resets) == 1
+def _save(**changes: object) -> str:
+    return settings.save_configuration(**{**_FORM, **changes})
 
 
-def test_save_configuration_resets_on_new_api_key(monkeypatch) -> None:
-    _isolate_config(monkeypatch)
-    resets: list[int] = []
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: resets.append(1))
+def test_saved_settings_load_again() -> None:
+    _save(
+        model=" openai:gpt-5 ",
+        api_key_value="sk-openai",
+        temperature=0.7,
+        max_iterations=4,
+        detail_level="high",
+        depth_policy="fixed",
+    )
+    config.__init__()
 
-    settings.save_configuration(**_ARGS)
-    settings.save_configuration(**{**_ARGS, "api_key_value": "sk-new"})
+    defaults = settings.load_defaults()
 
-    assert len(resets) == 2
+    assert (defaults.model, defaults.temperature, defaults.max_iterations) == ("openai:gpt-5", 0.7, 4)
+    assert (defaults.detail_level, defaults.depth_policy) == ("high", "fixed")
+    assert api_key("openai:gpt-5") == "sk-openai"
 
 
-def test_a_new_model_drops_the_previous_models_usual_key_variable(monkeypatch) -> None:
-    store = _isolate_config(monkeypatch)
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: None)
-    settings.save_configuration(**_ARGS)
-    assert store[("api", "api_key_env")] == "DEEPSEEK_API_KEY"
+@pytest.mark.parametrize(
+    "field,typed,saved",
+    [
+        ("temperature", 9, 2),
+        ("temperature", "hot", 0.2),
+        ("temperature", None, 0.2),
+        ("max_tokens", 0, 1),
+        ("max_tokens", float("inf"), 32768),
+        ("max_tokens", 99999999999999999999, 1_000_000),
+        ("max_iterations", 99, 8),
+        ("parallelism", 0, 1),
+        ("max_results_per_query", 99, 20),
+        ("max_pages_per_task", 99, 10),
+        ("detail_level", "huge", "auto"),
+        ("depth_policy", None, "adaptive"),
+    ],
+)
+def test_a_typed_value_is_held_within_its_bounds(field, typed, saved) -> None:
+    _save(**{field: typed})
 
-    settings.save_configuration(**{**_ARGS, "model": "openrouter/minimax/minimax-m2.5"})
+    assert getattr(settings.load_defaults(), field) == saved
 
-    assert store[("api", "api_key_env")] == ""
+
+def test_a_field_left_blank_keeps_the_number_in_use() -> None:
+    _save(max_tokens=20000, parallelism=5)
+
+    _save(max_tokens=None, parallelism="many")
+
+    defaults = settings.load_defaults()
+    assert (defaults.max_tokens, defaults.parallelism) == (20000, 5)
+
+
+def test_a_hand_edited_file_loads_within_bounds(home) -> None:
+    (home / ".shandu").mkdir()
+    (home / ".shandu" / "config.json").write_text(
+        json.dumps({"api": {"temperature": 9}, "orchestration": {"parallelism": 99}}),
+        encoding="utf-8",
+    )
+    config.__init__()
+
+    defaults = settings.load_defaults()
+
+    assert (defaults.temperature, defaults.parallelism) == (2, 8)
+
+
+def test_a_blank_key_keeps_the_saved_one_for_the_same_provider() -> None:
+    _save(api_key_value="sk-deepseek")
+
+    _save(model="deepseek:deepseek-pro")
+
+    assert api_key("deepseek:deepseek-pro") == "sk-deepseek"
+
+
+def test_a_new_provider_without_a_key_drops_the_previous_one() -> None:
+    _save(api_key_value="sk-deepseek")
+
+    _save(model="openai:gpt-5")
+
+    assert api_key("openai:gpt-5") is None
+    assert "sk-deepseek" not in config.path.read_text(encoding="utf-8")
+
+
+def test_saving_under_an_overriding_model_drops_the_other_providers_key(monkeypatch) -> None:
+    _save(api_key_value="sk-deepseek")
+    monkeypatch.setenv("SHANDU_MODEL", "openai:gpt-5")
+    config.__init__()
+
+    _save(model="openai:gpt-5")
+
+    monkeypatch.delenv("SHANDU_MODEL")
+    config.__init__()
+    assert api_key("openai:gpt-5") is None
+
+
+def test_an_environment_key_stays_with_the_provider_it_was_exported_for(monkeypatch) -> None:
+    _save(api_key_value="sk-deepseek")
+    monkeypatch.setenv("SHANDU_MODEL", "openai:gpt-5")
+    monkeypatch.setenv("SHANDU_API_KEY", "sk-openai")
+    config.__init__()
+
+    _save(model="deepseek:deepseek-pro")
+    assert api_key("deepseek:deepseek-pro") == "sk-deepseek"
+
+    _save(model="anthropic:claude")
+    assert api_key("anthropic:claude") is None
+
+    _save(model="openai:gpt-5-mini")
+    assert api_key("openai:gpt-5-mini") == "sk-openai"
+    assert "sk-openai" not in config.path.read_text(encoding="utf-8")
+
+
+def test_a_typed_key_replaces_the_environments_until_shandu_restarts(monkeypatch) -> None:
+    monkeypatch.setenv("SHANDU_API_KEY", "sk-exported")
+    config.__init__()
+
+    _save(api_key_value="sk-typed")
+    _save()
+
+    assert api_key("deepseek:deepseek-flash") == "sk-typed"
+
+
+@pytest.mark.parametrize("typo", ["gpt-4o", "opnai:gpt-5", "  "])
+def test_a_model_without_a_known_provider_is_not_saved(typo) -> None:
+    _save(api_key_value="sk-deepseek")
+
+    message = _save(model=typo, parallelism=5)
+
+    assert message.startswith("Not saved.") and "provider:model" in message
+    config.__init__()
+    assert settings.load_defaults().model == "deepseek:deepseek-flash"
+    assert settings.load_defaults().parallelism == 3
 
 
 def test_save_says_whether_the_key_is_in_place(monkeypatch) -> None:
-    _isolate_config(monkeypatch)
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: None)
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-
-    missing = settings.save_configuration(**_ARGS)
+    missing = _save()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "your_provider_api_key_here")
-    placeholder = settings.save_configuration(**_ARGS)
+    placeholder = _save()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
-    found = settings.save_configuration(**_ARGS)
+    found = _save()
+    managed = _save(model="ollama:llama3")
 
     assert missing.endswith("no API key yet. Paste one above or set DEEPSEEK_API_KEY.")
-    assert placeholder.endswith("no API key yet. Paste one above or set DEEPSEEK_API_KEY.")
-    assert found.endswith("the API key is in DEEPSEEK_API_KEY.")
+    assert placeholder == missing
+    assert found.endswith("its API key is set.")
+    assert managed.endswith("its provider manages the key.")
 
 
-def test_gradio_save_action_clears_key_and_syncs_env(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    from shandu.ui.gradio import layout as gradio_layout
-
-    monkeypatch.setattr(gradio_layout, "save_configuration", lambda **kwargs: "Saved.")
-    defaults = SimpleNamespace(model="openai/gpt-4o", api_key_env="", max_tokens=32768)
-    monkeypatch.setattr(gradio_layout, "load_defaults", lambda: defaults)
-    msg, masthead, env_update, key_value, synced_model, synced_tokens = gradio_layout._save_action(
-        "openai/gpt-4o", "DEEPSEEK_API_KEY", "sk-secret", 0.2, 0, 2, 3, "auto", "adaptive", 8, 6
+def test_the_save_button_clears_the_typed_key_and_shows_what_was_saved() -> None:
+    message, key_field, model, _, max_tokens, *_, masthead = actions.save_action(
+        "openai:gpt-5", "sk-secret", 0.2, 0, 2, 3, "auto", "adaptive", 8, 6
     )
-    assert msg == "Saved."
-    assert "openai/gpt-4o" in masthead
-    assert env_update["value"] == ""
-    assert env_update["placeholder"] == "OPENAI_API_KEY"
-    assert key_value == ""
-    assert synced_model == "openai/gpt-4o"
-    assert synced_tokens == 32768
-
-
-def test_switching_provider_without_new_key_clears_previous_saved_key(monkeypatch) -> None:
-    store = _isolate_config(monkeypatch)
-    monkeypatch.setattr(settings, "reset_bootstrap", lambda: None)
-    settings.save_configuration(**{**_ARGS, "api_key_value": "sk-deepseek-secret"})
-    assert store[("api", "api_key")] == "sk-deepseek-secret"
-
-    settings.save_configuration(
-        **{**_ARGS, "model": "openai/gpt-5", "api_key_env": "", "api_key_value": ""}
+    refused, *unchanged = actions.save_action(
+        "gpt-5", "sk-secret", 0.2, 0, 2, 3, "auto", "adaptive", 8, 6
     )
-    assert store[("api", "api_key")] == ""
-    assert settings._clamped_int(float("inf"), 10, 1, 20) == 10
+
+    assert message.startswith("Saved.")
+    assert "openai:gpt-5" in masthead
+    assert (key_field, model, max_tokens) == ("", "openai:gpt-5", 1)
+    assert "sk-secret" not in message + masthead
+    assert refused.startswith("Not saved.") and unchanged == [gr.skip()] * 11

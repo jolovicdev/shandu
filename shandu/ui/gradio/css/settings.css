@@ -1,0 +1,129 @@
+/* Settings: Gradio's sidebar, with a labelled toggle on the red bar. */
+
+.shandu-settings .sidebar-content {
+  height: calc(100% - 72px) !important;
+  margin-top: 72px;
+  padding: 0 24px 48px !important;
+  background: var(--page) !important;
+  overscroll-behavior: contain;
+}
+
+.shandu-settings.open {
+  border-left: 1px solid var(--line);
+  background: var(--page) !important;
+}
+
+/* A closed sidebar waits off screen; its fields leave the tab order. */
+.shandu-settings:not(.open) .sidebar-content {
+  visibility: hidden;
+}
+
+.shandu-settings input[type=number] {
+  font-size: 0.9rem !important;
+}
+
+/* Closed, its toggle leaves with the page's top instead of covering the text. */
+.shandu-settings:not(.open) {
+  position: absolute !important;
+}
+
+/* Gradio's narrow sliders otherwise grow scrollbars of their own. */
+.shandu-settings :is(.block, .wrap, .head) {
+  overflow: visible !important;
+}
+
+.shandu-settings h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.shandu-settings :is(.column, .form) {
+  gap: 22px !important;
+}
+
+.shandu-settings .label-wrap {
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 6px;
+}
+
+.shandu-settings .label-wrap > span:first-child {
+  color: var(--ink-3) !important;
+  font-size: 0.92rem !important;
+}
+
+.shandu-settings .label-wrap ~ div {
+  padding-top: 16px !important;
+}
+
+.shandu-settings .toggle-button {
+  top: 16px !important;
+  width: auto !important;
+  height: 40px !important;
+  padding: 0 14px !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  background: var(--sheet) !important;
+  box-shadow: none !important;
+  color: var(--ink-2) !important;
+  font-size: 0.9rem !important;
+}
+
+.shandu-settings:not(.open) .toggle-button {
+  margin-right: 28px;
+}
+
+.shandu-settings.open .toggle-button {
+  margin-left: 24px;
+}
+
+.shandu-settings .toggle-button .chevron {
+  display: none !important;
+}
+
+/* Gradio turns the closed toggle around, chevron and all; its label turns back. */
+.shandu-settings .toggle-button::after {
+  content: 'Settings';
+  transform: rotate(180deg);
+}
+
+.shandu-settings.open .toggle-button::after {
+  content: 'Close';
+  transform: none;
+}
+
+/* Gradio's thumb is white with a faint shadow, which is lost on a light page. */
+.shandu-settings input[type=range]::-webkit-slider-thumb {
+  border: 1px solid var(--ink-3);
+}
+
+.shandu-settings input[type=range]::-moz-range-thumb {
+  border: 1px solid var(--ink-3);
+}
+
+/* Gradio paints the rest of the track and the thumb in fixed light greys. */
+.dark .shandu-settings input[type=range] {
+  --neutral-200: var(--line);
+}
+
+/* Toasts clear the bar at the top and follow the page's colors. */
+
+.toast-wrap {
+  top: 64px !important;
+}
+
+.toast-body {
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  background: var(--page) !important;
+}
+
+.toast-body :is(.toast-title, .toast-text, .toast-close, .toast-icon) {
+  color: var(--ink) !important;
+}
+
+.toast-body.error :is(.toast-title, .toast-icon) {
+  color: var(--error) !important;
+}

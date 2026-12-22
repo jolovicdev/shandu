@@ -3,206 +3,394 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import json
 import re
 import threading
-from datetime import date
+import time
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 import gradio as gr
 import pytest
+from cli_fakes import isolate, only_run_id
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+)
+from ui_fakes import QUERY, Quoting, brief, plan, research, script_research
 
 import shandu.ui.gradio.app as app_module
-from shandu.config import config
-from shandu.contracts import RunEvent
-from shandu.runtime.calls import ProviderRejectedError
-from shandu.ui.gradio import layout as layout_module
-from shandu.ui.gradio_app import GuiRunState
-from shandu.ui.gradio.layout import _outputs, build_gui
+from shandu.contracts import CitationEntry, ResearchRequest, ResearchRunResult, RunEvent
+from shandu.orchestrator import FilteredOutError
+from shandu.runtime import ModelCallError, ProviderRejectedError
+from shandu.services.run_store import default_run_store
+from shandu.ui.gradio import actions, layout
 from shandu.ui.gradio.settings import GuiDefaults
+from shandu.ui.gradio.state import GuiRunState
+
+# The order of a handler's outputs.
+PROGRESS, HEADING, CONTENTS, REPORT, DETAILS, RUN_ID, DOWNLOAD, PANEL, STOP, CONTINUE = range(10)
 
 
-def test_gradio_task_status_not_completed_on_trace_completed_message() -> None:
-    state = GuiRunState()
-    state.apply_event(
-        RunEvent(
-            stage="search",
-            message="Task t1 started",
-            payload={"task_id": "t1", "focus": "f"},
-        )
-    )
-    state.apply_event(
-        RunEvent(
-            stage="search",
-            message="Task t1 query completed",
-            metrics={"trace_type": "query_completed", "hits": 3},
-            payload={"task_id": "t1", "query": "abc"},
-        )
-    )
-
-    task = state.task_rows["t1"]
-    assert task["Status"] == "running"
+@pytest.fixture(autouse=True)
+def _home(tmp_path, monkeypatch) -> None:
+    isolate(tmp_path, monkeypatch)
 
 
-def test_gradio_task_status_completed_only_on_final_task_event() -> None:
-    state = GuiRunState()
-    state.apply_event(
-        RunEvent(
-            stage="search",
-            message="Task t1 started",
-            payload={"task_id": "t1"},
-        )
-    )
-    state.apply_event(
-        RunEvent(
-            stage="search",
-            message="Task t1 completed",
-            payload={"task_id": "t1"},
-        )
-    )
-
-    task = state.task_rows["t1"]
-    assert task["Status"] == "completed"
+def replay(events: list[RunEvent], query: str = QUERY) -> GuiRunState:
+    state = GuiRunState(query=query)
+    for event in events:
+        state.apply_event(event)
+    return state
 
 
-def test_gradio_model_calls_update_from_live_events() -> None:
-    state = GuiRunState()
-    state.apply_event(
-        RunEvent(
-            stage="plan",
-            message="Iteration 1 plan ready",
-            metrics={"agent_model_calls": 1},
-        )
-    )
-
-    strip = state.strip_html(running=True)
-    assert "model calls" in strip
-    assert "<b>1</b>" in strip
+def line_states(html: str) -> list[tuple[str, str]]:
+    return [
+        (text, state)
+        for state, text in re.findall(r"<li class='is-(\w+)'>.*?<span[^>]*>([^<]*)", html)
+    ]
 
 
-def test_gradio_run_output_contract_stays_aligned() -> None:
-    state = GuiRunState()
-    assert len(state.render(running=False).as_tuple()) == 7
-    assert len(_outputs(state=state, running=False, download_path=None)) == 13
+def visible(update) -> bool:
+    return update["visible"]
 
 
-def test_run_generator_close_stops_worker(monkeypatch) -> None:
-    started = threading.Event()
-    cancelled = threading.Event()
+def engine_that(run):
+    """A stand-in for ShanduEngine whose runs do ``run(request, on_event)``."""
 
-    class BlockingEngine:
+    class Engine:
         @classmethod
-        def from_config(cls) -> BlockingEngine:
+        def from_config(cls):
             return cls()
-
-        async def run(self, request, progress_callback=None) -> None:
-            del request
-            started.set()
-            if progress_callback is not None:
-                progress_callback(RunEvent(stage="bootstrap", message="start"))
-            try:
-                await asyncio.sleep(3600)
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
 
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(layout_module, "ShanduEngine", BlockingEngine)
+    Engine.run = lambda self, request, on_event=None: run(request, on_event)
+    return Engine
 
-    gen = layout_module._run_action("q")
-    next(gen)
-    next(gen)
-    assert started.is_set()
-    gen.close()
+
+def test_a_run_shows_its_question_and_checklist_then_the_report(monkeypatch) -> None:
+    script_research(monkeypatch)
+
+    pages = list(actions.run_action(QUERY))
+
+    first, final = pages[0], pages[-1]
+    assert "<h1>Does it hold?</h1>" in first[PROGRESS]
+    assert ("Break the question down", "working") in line_states(first[PROGRESS])
+    assert visible(first[STOP]) and not visible(first[DOWNLOAD])
+    assert final[PROGRESS] == ""
+    assert "<h1>What holds</h1>" in final[HEADING]
+    assert "3 sources. 3 of 3 citations fully supported." in final[HEADING]
+    assert "[[1]](#ref-1" in final[REPORT] and "# What holds" not in final[REPORT]
+    assert "<a href='#section-3'>Limits</a>" in final[CONTENTS]
+    assert final[RUN_ID] == only_run_id()
+    assert visible(final[DOWNLOAD]) and visible(final[PANEL])
+    assert not visible(final[STOP]) and not visible(final[CONTINUE])
+
+
+def test_the_working_checklist_and_the_details_follow_the_events(monkeypatch) -> None:
+    script_research(monkeypatch)
+    events, result = research()
+
+    state = replay(events)
+    working = state.progress_html()
+    state.finish(result)
+    details = state.details_html()
+
+    settled = [("Two sites", "done"), ("One organisation", "half"), ("Weak sites", "open")]
+    assert line_states(working)[:3] == settled
+    assert "<p class='now is-turning'><span>Finishing</span>" in working
+    assert line_states(details) == settled
+    assert re.findall(r"<b>(Subagent \d)<small>(\w+)</small>", details) == [
+        ("Subagent 1", "done"),
+        ("Subagent 2", "done"),
+        ("Subagent 3", "done"),
+    ]
+    assert details.count("<small>1 searches<br>2 pages</small>") == 3
+    assert "<dt>Pages and snippets kept</dt><dd>6</dd>" in details
+    assert "<dt>Citation checks</dt><dd>3 supported</dd>" in details
+    assert "task_1" not in details
+
+
+def test_text_from_the_model_and_the_web_is_escaped(monkeypatch) -> None:
+    attack = "<img src=x onerror=alert(1)>"
+
+    class Failing(Quoting):
+        async def scrape_many(self, urls):
+            if "gamma" in urls[0]:
+                raise RuntimeError(attack)
+            return await super().scrape_many(urls)
+
+    fake = script_research(
+        monkeypatch,
+        scraper=Failing(),
+        brief_writer=brief([attack, "B", "C"]),
+        planner=plan(attack, "one organisation"),
+        reporter=f"# {attack}\n\n## {attack}\n\nOne [1].\n\n## B\n\nx\n\n## C\n\ny",
+    )
+    fake.search.by_query[attack] = fake.search.by_query.pop("two sites")
+    events, result = research(query=attack)
+
+    state = replay(events, query=attack)
+    pages = [state.progress_html(), state.details_html()]
+    state.finish(result)
+    pages += [state.heading_html(), state.contents_html(), state.details_html()]
+    state.fail(attack, attack)
+    pages.append(state.progress_html())
+
+    for html in pages:
+        assert "<img" not in html
+        assert "&lt;img src=x" in html
+
+
+def test_a_marker_links_to_its_reference_under_any_title() -> None:
+    title = 'The "best" [pick] | of \\ all'
+    state = GuiRunState()
+    state.finish(
+        ResearchRunResult(
+            run_id="r",
+            request=ResearchRequest(query="q"),
+            report_markdown="# T\n\n| a | b [1] |\n|---|---|\n",
+            citations=[
+                CitationEntry(
+                    citation_id=1,
+                    url="https://a.org",
+                    title=title,
+                    publisher="a.org",
+                    accessed_at="2026-01-01",
+                )
+            ],
+        )
+    )
+
+    row = state.body_markdown().splitlines()[0]
+
+    name = re.search(r'\[\[1\]\]\(#ref-1 "([^"]*)"\)', row)[1]
+    assert " ".join(name.split()) == "The best pick of all (a.org)"
+    assert not set('|[]\\') & set(name)
+
+
+def test_markers_in_code_and_links_are_left_alone_and_references_get_anchors() -> None:
+    state = GuiRunState()
+    state.finish(
+        ResearchRunResult(
+            run_id="r",
+            request=ResearchRequest(query="q"),
+            report_markdown=(
+                "# Title\n\n## Summary\n\nA fact [1][2], see [RFC [1]](https://x.org). "
+                "Run `arr[1]` first.\n\n```\nx = data[2]\n## install step\n```\n\n"
+                "1. Item [1].\n\n    ```python\n    cache = layers[1]\n    ```\n\n"
+                "> ```\n> sizes = [1]\n> ```\n\n## Analysis\n\nMore [2].\n\n## Risks\n\nNone.\n\n"
+                "## References\n\n- **[1] a.org** - \"A\".\n"
+                "- **[2] b.org** - \"B\". (accessed 2026-10-28)\n"
+            ),
+        )
+    )
+
+    body, contents = state.body_markdown(), state.contents_html()
+
+    assert 'A fact [[1]](#ref-1 "")\u2060[[2]](#ref-2 ""), see [RFC [1]](https://x.org).' in body
+    for code in ("`arr[1]`", "\nx = data[2]\n## install step\n", "cache = layers[1]", "> sizes = [1]"):
+        assert code in body
+    assert "## <a id='section-2'></a>Analysis" in body
+    assert "- <a id='ref-2'></a>**[2] b.org**" in body
+    assert "(accessed <span class='shandu-date'>2026-10-28</span>)" in body
+    assert re.findall(r"#section-\d'>([^<]+)", contents) == ["Summary", "Analysis", "Risks"]
+
+
+def test_a_short_report_has_no_contents_list() -> None:
+    state = GuiRunState()
+    state.finish(
+        ResearchRunResult(
+            run_id="r",
+            request=ResearchRequest(query="q"),
+            report_markdown="# T\n\n## A\n\nx\n\n## B\n\ny\n\n## References\n\n- z",
+        )
+    )
+
+    assert state.contents_html() == ""
+
+
+def test_stop_ends_the_sessions_run_and_offers_to_continue_it(monkeypatch) -> None:
+    cancelled = threading.Event()
+
+    async def block(request, on_event):
+        on_event(RunEvent(stage="bootstrap", message="start", metrics={"run_id": "abc"}))
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(actions, "ShanduEngine", engine_that(block))
+    session = SimpleNamespace(session_hash="s1")
+    run = actions.run_action("q", http_request=session)
+    next(run)
+    next(run)
+
+    with pytest.raises(gr.Error, match="already in progress"):
+        actions.check_options("q", "settings", "pipeline", "settings", "", True, "", "", "", session)
+    with pytest.raises(gr.Error, match="in another window"):
+        actions.check_idle(SimpleNamespace(session_hash="s2"))
+    assert actions.open_report(["t", "", "", "x"], session) == (gr.skip(),) * 10
+    actions.stop_action(session)
+    final = list(run)[-1]
+
+    assert cancelled.wait(timeout=5)
+    assert "Stopped. The plan and every finished round are kept" in final[PROGRESS]
+    assert visible(final[CONTINUE]) and final[RUN_ID] == "abc"
+    assert not visible(final[STOP])
+    assert "s1" not in actions._ACTIVE_RUNS
+
+
+def test_closing_the_page_stops_the_run(monkeypatch) -> None:
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def block(request, on_event):
+        on_event(RunEvent(stage="bootstrap", message="start"))
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(actions, "ShanduEngine", engine_that(block))
+    run = actions.run_action("q")
+    next(run)
+    next(run)
+
+    assert started.wait(timeout=5)
+    run.close()
 
     assert cancelled.wait(timeout=5)
 
 
-class _BlockingEngine:
-    started = threading.Event()
-    cancelled = threading.Event()
+def test_continue_finishes_the_same_run(monkeypatch) -> None:
+    no_credit = ModelHTTPError.for_category(
+        ModelQuotaExceededError, status_code=402, model_name="m", body={"message": "no balance"}
+    )
+    fake = script_research(monkeypatch, reporter=no_credit)
 
-    @classmethod
-    def from_config(cls) -> _BlockingEngine:
-        return cls()
+    failed = list(actions.run_action(QUERY))[-1]
+    fake.runtime.scripts["reporter"] = "# Done\n\nOne [1]."
+    continued = list(actions.continue_action(failed[RUN_ID]))
 
-    async def run(self, request, progress_callback=None) -> None:
-        del request
-        if progress_callback is not None:
-            progress_callback(RunEvent(stage="bootstrap", message="start"))
-        self.started.set()
-        try:
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            self.cancelled.set()
-            raise
-
-    def close(self) -> None:
-        pass
+    assert "out of credit" in failed[PROGRESS]
+    assert visible(failed[CONTINUE])
+    assert failed[RUN_ID] == only_run_id()
+    assert "<h1>Does it hold?</h1>" in continued[0][PROGRESS]
+    assert continued[-1][RUN_ID] == failed[RUN_ID]
+    assert "<h1>Done</h1>" in continued[-1][HEADING]
+    assert not visible(continued[-1][CONTINUE])
 
 
-def test_gui_stop_button_calls_the_stop_handler() -> None:
-    demo = build_gui()
-    stop_ids = {
-        block._id
-        for block in demo.blocks.values()
-        if isinstance(block, gr.Button) and block.value == "Stop"
-    }
-    stoppers = [
-        dep
-        for dep in demo.fns.values()
-        if getattr(dep.fn, "__name__", "") == "_stop_action"
-        and {target for target, _ in dep.targets} & stop_ids
-    ]
-    assert len(stop_ids) == 1
-    assert len(stoppers) == 1
-    assert not stoppers[0].queue
+def test_events_waiting_when_a_run_fails_do_not_restart_its_subagents(monkeypatch) -> None:
+    async def fail_with_events_waiting(request, on_event):
+        for message in ("one", "two"):
+            on_event(
+                RunEvent(
+                    stage="search",
+                    message=message,
+                    iteration=0,
+                    payload={"task_id": message, "focus": "f", "serves": []},
+                )
+            )
+        raise RuntimeError("boom")
+
+    def once_the_run_has_ended(events):
+        while None not in events.queue:
+            time.sleep(0.001)
+        return next_events(events)
+
+    next_events = actions._next_events
+    monkeypatch.setattr(actions, "_next_events", once_the_run_has_ended)
+    monkeypatch.setattr(actions, "ShanduEngine", engine_that(fail_with_events_waiting))
+
+    final = list(actions.run_action("q"))[-1]
+
+    assert re.findall(r"<small>(\w+)</small></b>", final[DETAILS]) == ["stopped", "stopped"]
 
 
-def test_stop_ends_the_sessions_run_as_stopped(monkeypatch) -> None:
-    monkeypatch.setattr(layout_module, "ShanduEngine", _BlockingEngine)
-    _BlockingEngine.cancelled.clear()
-    page = SimpleNamespace(session_hash="s1")
+def test_a_failure_before_the_run_exists_offers_nothing_to_continue(monkeypatch) -> None:
+    async def refuse(request, on_event):
+        raise TimeoutError("read timed out")
 
-    gen = layout_module._run_action("q", http_request=page)
-    next(gen)
-    next(gen)
-    layout_module._stop_action(page)
+    monkeypatch.setattr(actions, "ShanduEngine", engine_that(refuse))
 
-    assert _BlockingEngine.cancelled.wait(timeout=5)
-    final = list(gen)[-1]
-    assert "<span class='stage'>Stopped</span>" in final[0]
-    assert "s1" not in layout_module._ACTIVE_RUNS
+    final = list(actions.run_action("q"))[-1]
+
+    assert "read timed out" in final[PROGRESS]
+    assert "TimeoutError" not in final[PROGRESS]
+    assert not visible(final[CONTINUE])
 
 
-def test_rejected_api_key_reads_as_a_settings_problem(monkeypatch) -> None:
-    class RejectingEngine(_BlockingEngine):
-        async def run(self, request, progress_callback=None) -> None:
-            raise ProviderRejectedError("key", "Your api key: ****3f9a is invalid")
-
-    monkeypatch.setattr(layout_module, "ShanduEngine", RejectingEngine)
-
-    final = list(layout_module._run_action("q"))[-1]
-
-    assert "rejected the API key. Check API key and Key variable in Settings." in final[0]
-    assert "ProviderRejectedError: The model provider rejected the API key" in final[0]
+def _caused_by(cause: Exception) -> ModelCallError:
+    error = ModelCallError("call failed")
+    error.__cause__ = cause
+    return error
 
 
-def test_error_hints_leave_other_errors_as_they_are() -> None:
-    assert layout_module._error_message(FileNotFoundError("runs/a/report.md")) == "runs/a/report.md"
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [
+        (ProviderRejectedError("no_key", "OPENAI_API_KEY is not set"), "No API key yet."),
+        (FilteredOutError("Nothing was found."), "Loosen them under Options"),
+        (ProviderRejectedError("key", "****3f9a is invalid"), "rejected the API key. Check API key"),
+        (ProviderRejectedError("model", "no such model"), "does not know this model. Check Model"),
+        (ProviderRejectedError("credit", "empty"), "out of credit. Add credit"),
+        (_caused_by(ModelRateLimitError(model_name="m", message="slow down")), "rate limiting"),
+        (_caused_by(ModelConnectionError("m", "refused")), "could not reach the model provider"),
+        (_caused_by(ModelAPIError("m", "boom")), "call failed"),
+        (FileNotFoundError("runs/a/report.md"), "runs/a/report.md"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+)
+def test_a_failure_says_what_to_do(error, hint) -> None:
+    assert hint in actions._error_message(error)
 
 
-def test_empty_question_asks_for_one_without_a_failed_run() -> None:
-    outputs = next(layout_module._run_action("  "))
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"query_value": "  "}, "Type a research question first."),
+        ({"since_value": "31/01/2025"}, "takes a date like 2025-01-31"),
+        ({"max_cost_value": "abc"}, "takes an amount above zero"),
+        ({"max_cost_value": "0"}, "takes an amount above zero"),
+        ({"include_value": "blog.a.org", "exclude_value": "a.org"}, "also the sites to skip"),
+        ({"since_value": "2999-01-01"}, "in the future"),
+        ({"include_value": "nature"}, "Check Only these sites: &#x27;nature&#x27;"),
+    ],
+)
+def test_an_invalid_option_is_named_without_starting_a_run(options, message) -> None:
+    options = {"query_value": "q", **options}
 
-    assert "Type a research question first." in outputs[0]
-    assert len(outputs) == 13
+    (page,) = actions.run_action(**options)
+
+    assert message in page[PROGRESS]
+    assert page[HEADING:] == (gr.skip(),) * 9
+    values = [options.get(name, default) for name, default in _OPTIONS.items()]
+    with pytest.raises(gr.Error):
+        actions.check_options(*values)
 
 
+_OPTIONS = {
+    "query_value": "q",
+    "depth_value": "settings",
+    "researcher_value": "pipeline",
+    "length_value": "settings",
+    "max_cost_value": "",
+    "audit_value": True,
+    "include_value": "",
+    "exclude_value": "",
+    "since_value": "",
+}
 _SAVED = GuiDefaults(
     model="m",
-    api_key_env="",
     temperature=0.2,
     max_tokens=100,
     max_iterations=2,
@@ -214,40 +402,34 @@ _SAVED = GuiDefaults(
 )
 
 
-@pytest.fixture(autouse=True)
-def _saved_settings(monkeypatch) -> None:
-    # Runs read the saved settings, which must not be the developer's own.
-    monkeypatch.setattr(layout_module, "load_defaults", lambda: _SAVED)
+def requested(monkeypatch, **options) -> ResearchRequest:
+    captured = []
 
-
-def _capture_request(monkeypatch, *args) -> object:
-    captured = {}
-
-    class CapturingEngine(_BlockingEngine):
-        async def run(self, request, progress_callback=None) -> None:
-            captured["request"] = request
-            raise RuntimeError("captured")
+    async def capture(request, on_event):
+        captured.append(request)
+        raise RuntimeError("captured")
 
     def refuse_to_save(**kwargs):
         raise AssertionError("a run must not save the settings")
 
-    monkeypatch.setattr(layout_module, "save_configuration", refuse_to_save)
-    monkeypatch.setattr(layout_module, "ShanduEngine", CapturingEngine)
-    list(layout_module._run_action("q", *args))
-    return captured["request"]
+    monkeypatch.setattr(actions, "load_defaults", lambda: _SAVED)
+    monkeypatch.setattr(actions, "save_configuration", refuse_to_save)
+    monkeypatch.setattr(actions, "ShanduEngine", engine_that(capture))
+    list(actions.run_action("q", **options))
+    return captured[0]
 
 
 def test_run_options_reach_the_request(monkeypatch) -> None:
-    request = _capture_request(
+    request = requested(
         monkeypatch,
-        "quick",
-        "agentic",
-        "concise",
-        "$0.5",
-        False,
-        "nature.com, https://www.who.int/news",
-        "example.com",
-        "2025-01-31",
+        depth_value="quick",
+        researcher_value="agentic",
+        length_value="concise",
+        max_cost_value="$0.5",
+        audit_value=False,
+        include_value="nature.com, https://www.who.int/news",
+        exclude_value="example.com",
+        since_value="2025-01-31",
     )
 
     assert (request.max_iterations, request.parallelism, request.max_pages_per_task) == (1, 2, 3)
@@ -259,8 +441,8 @@ def test_run_options_reach_the_request(monkeypatch) -> None:
     assert request.since == date(2025, 1, 31)
 
 
-def test_depth_from_settings_keeps_the_saved_settings(monkeypatch) -> None:
-    request = _capture_request(monkeypatch, "settings", "pipeline", "settings", "", True, "", "", "")
+def test_a_run_left_on_saved_settings_takes_them(monkeypatch) -> None:
+    request = requested(monkeypatch)
 
     assert (request.max_iterations, request.parallelism, request.max_pages_per_task) == (2, 3, 6)
     assert (request.max_results_per_query, request.detail_level) == (8, "standard")
@@ -268,353 +450,143 @@ def test_depth_from_settings_keeps_the_saved_settings(monkeypatch) -> None:
 
 
 def test_a_run_without_a_saved_length_fits_the_report_to_its_evidence(monkeypatch) -> None:
-    monkeypatch.setattr(
-        layout_module, "load_defaults", lambda: dataclasses.replace(_SAVED, detail_level="")
-    )
+    saved = dataclasses.replace(_SAVED, detail_level="")
+    monkeypatch.setattr(actions, "load_defaults", lambda: saved)
 
-    request = _capture_request(monkeypatch, "settings", "pipeline", "settings", "", True, "", "", "")
-
-    assert request.detail_level == "auto"
+    assert actions._request_from_options(*_OPTIONS.values()).detail_level == "auto"
 
 
-def test_a_malformed_since_date_asks_for_a_date() -> None:
-    outputs = next(layout_module._run_action("q", since_value="31/01/2025"))
-
-    assert "takes a date like 2025-01-31" in outputs[0]
-    assert len(outputs) == 13
-
-
-@pytest.mark.parametrize("amount", ["abc", "0"])
-def test_a_max_cost_that_is_not_a_positive_amount_is_refused(amount: str) -> None:
-    outputs = next(layout_module._run_action("q", max_cost_value=amount))
-
-    assert "Research budget takes an amount above zero" in outputs[0]
+def saved_report(run_id: str, question: str) -> None:
+    store = default_run_store()
+    store.create(run_id, ResearchRequest(query=question), None)
+    store.save_report(run_id, f"# {question}", [], {})
 
 
-def test_a_site_that_is_not_a_site_name_is_named_by_its_label() -> None:
-    outputs = next(layout_module._run_action("q", include_value="nature"))
+def test_a_recent_report_opens_the_row_that_was_clicked() -> None:
+    saved_report("a", "first question")
+    saved_report("b", "second question")
+    shown = actions.library_samples(actions.list_recent_reports())
+    saved_report("c", "newer question")
 
-    assert "Check Only these sites: &#x27;nature&#x27; is not a site name" in outputs[0]
-
-
-def test_the_check_before_a_run_stops_only_a_run_it_would_refuse() -> None:
-    with pytest.raises(gr.Error, match="Type a research question first."):
-        layout_module._check_options(" ", "settings", "pipeline", "settings", "", True, "", "", "")
-
-    layout_module._check_options("q", "settings", "pipeline", "settings", "", True, "", "", "")
-
-
-def test_run_button_sends_every_run_option() -> None:
-    demo = build_gui()
-    run = next(dep for dep in demo.fns.values() if getattr(dep.fn, "__name__", "") == "_run_action")
-    handler_inputs = [
-        name for name in inspect.signature(layout_module._run_action).parameters if name != "http_request"
-    ]
-
-    assert len(run.inputs) == len(handler_inputs)
-
-
-def test_save_and_run_share_runtime_concurrency_group() -> None:
-    demo = build_gui()
-    groups = {}
-    for dep in demo.fns.values():
-        name = getattr(dep.fn, "__name__", "")
-        if name in ("_save_action", "_run_action"):
-            groups[name] = (dep.concurrency_id, dep.concurrency_limit)
-
-    assert groups["_save_action"] == ("shandu_runtime", 1)
-    assert groups["_run_action"] == ("shandu_runtime", 1)
-
-
-def test_opening_a_saved_report_does_not_queue_behind_a_run() -> None:
-    demo = build_gui()
-    opener = next(dep for dep in demo.fns.values() if getattr(dep.fn, "__name__", "") == "_open_report")
-
-    assert opener.concurrency_id != "shandu_runtime"
-
-
-def test_opening_a_saved_report_leaves_the_live_run_of_that_session_alone(
-    monkeypatch, tmp_path
-) -> None:
-    from shandu.contracts import ResearchRequest
-    from shandu.services.run_store import RunStore
-
-    monkeypatch.setitem(config._config["runtime"], "storage_dir", str(tmp_path))
-    RunStore(tmp_path / "runs").create("a", ResearchRequest(query="first question"), None)
-    RunStore(tmp_path / "runs").save_report("a", "# first question", [], {})
-    shown = layout_module._library_samples(layout_module.list_recent_reports())
-    monkeypatch.setitem(layout_module._ACTIVE_RUNS, "s1", threading.Event())
-
-    running = layout_module._open_report(shown[0], SimpleNamespace(session_hash="s1"))
-    elsewhere = layout_module._open_report(shown[0], SimpleNamespace(session_hash="s2"))
-
-    assert running == (gr.skip(),) * 13
-    assert "first question" in elsewhere[1]
-
-
-def test_launch_gui_allows_runs_dir(monkeypatch, tmp_path) -> None:
-    launched: dict = {}
-
-    class FakeDemo:
-        def launch(self, **kwargs) -> None:
-            launched.update(kwargs)
-
-    monkeypatch.setattr(app_module, "build_gui", lambda: FakeDemo())
-    monkeypatch.setitem(
-        config._config["runtime"], "storage_dir", str(tmp_path / "storage")
-    )
-    app_module.launch_gui()
-
-    assert launched.get("allowed_paths") == [str(tmp_path / "storage" / "runs")]
-
-
-def test_gradio_strip_shows_citation_audit_counts() -> None:
-    from shandu.contracts import ResearchRequest, ResearchRunResult
-
-    state = GuiRunState()
-    state.apply_result(
-        ResearchRunResult(
-            run_id="r1",
-            request=ResearchRequest(query="q"),
-            report_markdown="# R",
-            run_stats={
-                "citation_audit": {"supported": 36, "partial": 0, "unsupported": 2, "unchecked": 1}
-            },
-        )
-    )
-    state.stage = "complete"
-
-    strip = state.strip_html(running=False)
-
-    assert "citation checks <b>36 supported · 2 removed · 1 unchecked</b>" in strip
-
-
-def test_gradio_evidence_counts_every_task_while_running() -> None:
-    state = GuiRunState()
-    for task_id, evidence in (("t1", 3), ("t2", 4)):
-        state.apply_event(
-            RunEvent(
-                stage="search",
-                message=f"Task {task_id} completed",
-                metrics={"evidence": evidence},
-                payload={"task_id": task_id},
-            )
-        )
-
-    assert "evidence <b>7</b>" in state.strip_html(running=True)
-
-
-def test_gradio_pages_read_add_up_over_a_subagents_scrape_events() -> None:
-    state = GuiRunState()
-    for task_id, scraped in (("t1", 1), ("t1", 0), ("t1", 1), ("t2", 4)):
-        state.apply_event(
-            RunEvent(
-                stage="search",
-                message=f"Task {task_id} scrape completed",
-                metrics={"trace_type": "scrape_completed", "scraped": scraped},
-                payload={"task_id": task_id},
-            )
-        )
-
-    assert [row["Scraped"] for row in state.task_rows.values()] == ["2", "4"]
-    assert "pages <b>6</b>" in state.strip_html(running=True)
-
-
-def test_gradio_stopped_run_marks_open_subagents_stopped() -> None:
-    state = GuiRunState()
-    for task_id in ("t1", "t2"):
-        state.apply_event(
-            RunEvent(stage="search", message=f"Task {task_id} started", payload={"task_id": task_id})
-        )
-    state.apply_event(
-        RunEvent(stage="search", message="Task t1 completed", payload={"task_id": "t1"})
-    )
-
-    state.run_id = "e319d654da6f4c02977"
-    state.apply_stopped()
-    strip = state.strip_html(running=False)
-
-    assert [row["Status"] for row in state.task_rows.values()] == ["completed", "stopped"]
-    assert "<span class='stage'>Stopped</span>" in strip
-    assert "Continue it with <code>shandu resume e319d654</code>." in strip
-
-
-def test_gradio_subagent_cards_keep_arrival_order() -> None:
-    state = GuiRunState()
-    for task_id in ("iter_1_root_cause", "iter_1_deployment", "iter_1_post_incident"):
-        state.apply_event(
-            RunEvent(stage="search", message=f"Task {task_id} started", payload={"task_id": task_id})
-        )
-
-    labels = re.findall(r"<span class='id'>([^<]+)</span>", state.task_board_html())
-
-    assert labels == ["Subagent 1", "Subagent 2", "Subagent 3"]
-
-
-def test_gradio_feed_lines_use_words_not_raw_fields() -> None:
-    state = GuiRunState()
-    state.apply_event(
-        RunEvent(
-            stage="search",
-            message="Task iter_1_task_1 query completed",
-            metrics={"trace_type": "query_completed", "hits": 6, "query": "abc"},
-            payload={"task_id": "iter_1_task_1", "query": "abc"},
-        )
-    )
-
-    feed = state.event_feed_html()
-
-    assert "<span class='meta'>results 6 · “abc”</span>" in feed
-    assert "iter_1_task_1" not in feed
-
-
-def test_recent_report_click_opens_the_report_the_page_shows(monkeypatch, tmp_path) -> None:
-    from shandu.contracts import ResearchRequest
-    from shandu.services.run_store import RunStore
-
-    monkeypatch.setitem(config._config["runtime"], "storage_dir", str(tmp_path))
-    store = RunStore(tmp_path / "runs")
-    for run_id, question in (("a", "first question"), ("b", "second question")):
-        store.create(run_id, ResearchRequest(query=question), None)
-        store.save_report(run_id, f"# {question}", [], {})
-    shown = layout_module._library_samples(layout_module.list_recent_reports())
-    store.create("c", ResearchRequest(query="newer question"), None)
-    store.save_report("c", "# newer question", [], {})
-
-    outputs = layout_module._open_report(shown[0])
+    page = actions.open_report(shown[0])
 
     assert [sample[-1] for sample in shown] == ["b", "a"]
-    assert "second question" in outputs[1]
-    # The question box keeps whatever the user is typing.
-    assert len(outputs) == 13
-    assert re.fullmatch(r"\d{2} \w{3} \d{4}, \d{2}:\d{2}", shown[0][2])
+    assert "second question" in page[HEADING]
+    assert f"{shown[0][2]}." in page[HEADING].replace("\N{NO-BREAK SPACE}", " ")
+    assert page[RUN_ID] == "b" and visible(page[DOWNLOAD])
+    assert page[PROGRESS] == "" and not visible(page[CONTINUE])
 
 
-def test_library_rows_show_the_start_and_cut_long_titles_at_a_word(monkeypatch, tmp_path) -> None:
-    import json
-    from datetime import datetime, timezone
+def test_a_run_without_a_report_opens_to_be_continued() -> None:
+    store = default_run_store()
+    store.create("a", ResearchRequest(query="unfinished question"), None)
+    (sample,) = actions.library_samples(actions.list_recent_reports())
 
-    from shandu.contracts import ResearchRequest
-    from shandu.services.run_store import RunStore
+    interrupted = actions.open_report(sample)
+    store.set_status("a", "cancelled")
+    stopped = actions.open_report(sample)
 
-    monkeypatch.setitem(config._config["runtime"], "storage_dir", str(tmp_path))
-    store = RunStore(tmp_path / "runs")
+    assert sample[1] == "Not finished"
+    assert "If another window is still working on it" in interrupted[PROGRESS]
+    assert "<b>unfinished question</b>Stopped." in stopped[PROGRESS]
+    assert visible(stopped[CONTINUE]) and stopped[RUN_ID] == "a"
+    assert not visible(stopped[DOWNLOAD])
+
+
+def test_the_address_names_the_report_to_open() -> None:
+    saved_report("a", "first question")
+
+    linked = actions.open_linked(SimpleNamespace(session_hash="s", query_params={"run": "a"}))
+    plain = actions.open_linked(SimpleNamespace(session_hash="s", query_params={}))
+
+    assert "first question" in linked[HEADING]
+    assert plain == (gr.skip(),) * 10
+
+
+def test_a_run_its_filters_left_empty_is_not_offered_again(monkeypatch) -> None:
+    script_research(monkeypatch).search.hits = []
+
+    final = list(actions.run_action(QUERY, include_value="nature.com"))[-1]
+
+    assert "Nothing was found within the site and date filters." in final[PROGRESS]
+    assert final[RUN_ID] and not visible(final[CONTINUE])
+
+
+def test_a_report_gone_from_disk_says_so() -> None:
+    page = actions.open_report(["t", "", "", "gone"])
+
+    assert "Saved report gone is no longer on disk." in page[PROGRESS]
+    assert not visible(page[DOWNLOAD]) and not visible(page[CONTINUE])
+
+
+def test_library_rows_show_the_start_and_cut_long_titles_at_a_word(tmp_path) -> None:
     question = "How do grid operators estimate inertia across interconnected regions in real time?"
-    store.create("a", ResearchRequest(query=question), None)
-    store.save_report("a", "# a", [], {})
-    status_path = tmp_path / "runs" / "a" / "status.json"
+    saved_report("a", question)
+    status_path = default_run_store().run_dir("a") / "status.json"
     status = json.loads(status_path.read_text())
     status["created_at"] = "2026-01-02T03:04:00+00:00"
     status_path.write_text(json.dumps(status))
 
-    (title, _, started, _) = layout_module._library_samples(layout_module.list_recent_reports())[0]
+    ((title, _, started, _),) = actions.library_samples(actions.list_recent_reports())
 
-    assert started == datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc).astimezone().strftime(
-        "%d %b %Y, %H:%M"
-    )
+    local = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc).astimezone()
+    assert started == local.strftime("%d %b %Y, %H:%M")
     assert len(title) <= 60 and title.endswith(" …")
     assert question.startswith(title.removesuffix(" …"))
 
 
-def test_a_report_gone_from_disk_says_so() -> None:
-    outputs = layout_module._open_report(["t", "", "", "gone"])
-
-    assert "Saved report gone is no longer on disk." in outputs[0]
-
-
-def test_each_visit_reads_the_saved_settings() -> None:
-    loaded = layout_module._load_settings()
-
-    assert loaded[4:6] == (2, 3)
-    assert "<code>m</code>" in loaded[-1]
-
-
-def test_gui_needs_no_heartbeat_connection() -> None:
-    assert build_gui().config["connect_heartbeat"] is False
-
-
-def test_each_visit_loads_settings_and_each_run_starts_after_its_check_passes() -> None:
-    demo = build_gui()
-    handlers = {getattr(dep.fn, "__name__", ""): dep for dep in demo.fns.values()}
-    check, run = handlers["_check_options"], handlers["_run_action"]
-
-    assert "_load_settings" in handlers
-    assert run.trigger_after == check._id
-    assert run.trigger_only_on_success
-
-
-def test_citations_and_contents_link_within_the_report() -> None:
-    state = GuiRunState()
-    state.report_markdown = (
-        "# Title\n\n## Summary\n\nA fact [1][2], see [Source](https://x.org). "
-        "Run `arr[1]` first.\n\n```\nx = data[2]\n## install step\n```\n\n"
-        "## Analysis\n\nMore [2].\n\n## Risks\n\nNone.\n\n## References\n\n"
-        '- **[1] a.org** - "A". [Source](https://a.org)\n'
-        '- **[2] b.org** - "B". [Source](https://b.org) (accessed 2026-10-28)\n'
+def test_a_library_title_without_spaces_is_cut_rather_than_dropped() -> None:
+    report = actions.RecentReport(
+        run_id="r", title="研" * 80, started_at="", citations=None, usd_spent=None
     )
 
-    body = state.body_markdown()
-    contents = state.contents_html()
-
-    assert "A fact [[1]](#ref-1)[[2]](#ref-2), see [Source](https://x.org)." in body
-    assert "Run `arr[1]` first." in body
-    assert "\nx = data[2]\n## install step\n" in body
-    assert "## <a id='section-2'></a>Analysis" in body
-    assert "## References" in body
-    assert "- <a id='ref-2'></a>**[2] b.org**" in body
-    assert "(accessed <span class='shandu-date'>2026-10-28</span>)" in body
-    assert "<a href='#section-3'>Risks</a>" in contents
-    assert "install step" not in contents
+    assert actions.library_samples([report])[0][0] == "研" * 58 + " …"
 
 
-def test_gradio_state_run_id_recoverable_error_multi_iter_and_fences() -> None:
-    state = GuiRunState()
-    state.apply_event(RunEvent(stage="bootstrap", message="Init", metrics={"run_id": "abcd1234efgh"}))
-    assert state.run_id == "abcd1234efgh"
-    state.apply_event(RunEvent(stage="search", message="Task t1 started", iteration=0, payload={"task_id": "t1", "focus": "F1"}))
-    state.apply_event(
-        RunEvent(
-            stage="error",
-            message="Task t1 search failed",
-            iteration=0,
-            metrics={"trace_type": "search_failed"},
-            payload={"task_id": "t1", "reason": "timeout"},
-        )
-    )
-    assert state.stage == "search"
-    assert state.task_rows["t1"]["Status"] == "running"
-    assert "timeout" in state.event_feed_html()
+@pytest.mark.parametrize(
+    ("audit", "standing"),
+    [
+        ({"supported": 12, "unchecked": 12}, "12 of 24 citations fully supported, 12 not checked."),
+        ({"supported": 3, "partial": 1, "unsupported": 2}, "3 of 4 citations fully supported, 2 removed."),
+    ],
+)
+def test_the_heading_counts_the_citations_nobody_checked(audit, standing) -> None:
+    state = GuiRunState(metrics={"citation_audit": audit})
 
-    state.apply_event(RunEvent(stage="search", message="Task t1 completed", iteration=0, metrics={"evidence": 3}, payload={"task_id": "t1"}))
-    state.apply_event(RunEvent(stage="search", message="Task t1 started", iteration=1, payload={"task_id": "t1", "focus": "F2"}))
-    state.apply_event(RunEvent(stage="search", message="Task t1 completed", iteration=1, metrics={"evidence": 4}, payload={"task_id": "t1"}))
-    assert state._evidence_count() == 7
-
-    state.report_markdown = "```python\n# not a title\n```\n\n# Real Title\n\nSee [RFC [1] spec](https://x.org) [1].\n"
-    assert "Real Title" in state.title_html()
-    assert "# not a title" in state.body_markdown()
-    assert "[RFC [1] spec](https://x.org) [[1]](#ref-1)." in state.body_markdown()
+    assert standing in state._standing()
 
 
-def test_citation_links_skip_code_fenced_in_list_items_and_quotes() -> None:
-    # The report renderer leaves these fences byte for byte; the GUI must not
-    # turn the code's subscripts into citation links either.
-    state = GuiRunState()
-    state.report_markdown = (
-        "# Title\n\n## Steps\n\n1. Load the cache [1].\n\n    ```python\n    cache = layers[1]\n    ```\n\n"
-        "> ```\n> sizes = [1]\n> ```\n\n## References\n\n- **[1] a.org** - \"A\".\n"
-    )
-
-    body = state.body_markdown()
-
-    assert "1. Load the cache [[1]](#ref-1)." in body
-    assert "    cache = layers[1]\n" in body
-    assert "> sizes = [1]\n" in body
+def handlers() -> tuple[gr.Blocks, dict]:
+    demo = layout.build_gui()
+    return demo, {getattr(dep.fn, "__name__", ""): dep for dep in demo.fns.values()}
 
 
-def test_gradio_error_message_non_empty_and_show_report_js_keeps_running_title() -> None:
-    from shandu.ui.gradio import layout as gradio_layout
+def test_runs_wait_their_turn_and_other_actions_do_not() -> None:
+    demo, by_name = handlers()
 
-    assert gradio_layout._error_message(TimeoutError()) == "TimeoutError"
-    assert ".shandu-strip.is-running" in gradio_layout._SHOW_REPORT_JS
+    for name in ("run_action", "continue_action"):
+        assert (by_name[name].concurrency_id, by_name[name].concurrency_limit) == ("shandu_runtime", 1)
+    for name in ("open_report", "save_action"):
+        assert by_name[name].concurrency_id != "shandu_runtime"
+    assert not by_name["stop_action"].queue
+    assert demo.config["connect_heartbeat"] is False
 
+
+def test_a_run_starts_after_its_check_passes_and_sends_every_option() -> None:
+    _, by_name = handlers()
+    check, run = by_name["check_options"], by_name["run_action"]
+    parameters = inspect.signature(actions.run_action).parameters
+
+    assert run.trigger_after == check._id and run.trigger_only_on_success
+    assert len(run.inputs) == len(check.inputs) == len(parameters) - 1
+    assert "load_settings" in by_name
+
+
+def test_the_gui_may_serve_reports_from_the_runs_directory(monkeypatch) -> None:
+    launched: dict = {}
+    demo = SimpleNamespace(launch=lambda **kwargs: launched.update(kwargs))
+    monkeypatch.setattr(app_module, "build_gui", lambda: demo)
+
+    app_module.launch_gui()
+
+    assert launched["allowed_paths"] == [str(default_run_store().root)]

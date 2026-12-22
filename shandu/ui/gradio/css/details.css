@@ -1,0 +1,225 @@
+/* Details: numbers, subagents, and the log, closed until asked for */
+
+.shandu-details {
+  align-self: center;
+  width: min(720px, calc(100% - 40px)) !important;
+  margin: 40px 0 0 !important;
+}
+
+/* In line with the report's column rather than the page's middle. */
+.shandu-reading:has(.shandu-heading) ~ .shandu-details {
+  position: relative;
+  left: 142px;
+  width: min(41rem, calc(100% - 40px)) !important;
+  padding-top: 20px !important;
+  border-top: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+}
+
+.shandu-details .label-wrap {
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 6px;
+  width: auto !important;
+  padding: 6px 0 !important;
+}
+
+.shandu-details .label-wrap > span:first-child {
+  color: var(--ink-3) !important;
+  font-size: 0.92rem !important;
+}
+
+.shandu-details h3 {
+  margin: 36px 0 8px;
+  color: var(--ink);
+  font-size: 0.98rem;
+  font-weight: 600;
+}
+
+.shandu-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 18px 24px;
+  margin: 12px 0 0;
+}
+
+.shandu-facts dt {
+  color: var(--ink-3);
+  font-size: 0.84rem;
+}
+
+.shandu-facts dd {
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-size: 0.95rem;
+}
+
+.shandu-details ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shandu-details small {
+  color: var(--ink-3);
+  font-size: 0.84rem;
+  font-weight: 400;
+}
+
+.shandu-tasks li {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) auto;
+  gap: 4px 20px;
+  margin: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.shandu-tasks b {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.shandu-tasks b small {
+  display: block;
+}
+
+.shandu-tasks p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: inherit;
+}
+
+:is(.shandu-tasks .is-failed b small, .shandu-log .is-error p) {
+  color: var(--error);
+}
+
+.shandu-log {
+  max-height: 360px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+.shandu-log li {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+  padding: 6px 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.shandu-log time {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.shandu-log p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: inherit;
+  overflow-wrap: anywhere;
+}
+
+.shandu-log small {
+  display: block;
+}
+
+/* Recent reports */
+
+.shandu-library {
+  width: auto !important;
+  margin: 56px var(--narrow) 0 !important;
+}
+
+.shandu-library .label {
+  color: var(--ink) !important;
+  font-size: 1rem !important;
+  font-weight: 600 !important;
+}
+
+.shandu-library :is(.table-wrap, table) {
+  width: 100% !important;
+  border: 0 !important;
+  border-collapse: collapse !important;
+  background: none !important;
+}
+
+.shandu-library :is(thead, td:nth-child(4)) {
+  display: none !important;
+}
+
+.shandu-library tr {
+  border: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  background: none !important;
+  cursor: pointer;
+}
+
+.shandu-library td {
+  padding: 14px 24px 14px 0 !important;
+  border: 0 !important;
+  background: none !important;
+  color: var(--ink-3) !important;
+  font-size: 0.9rem !important;
+}
+
+.shandu-library td:nth-child(3) {
+  padding-right: 0 !important;
+}
+
+.shandu-library td:first-child {
+  width: 100%;
+  color: var(--ink) !important;
+  font-size: 0.98rem !important;
+}
+
+.shandu-library td > div {
+  width: auto !important;
+  max-width: none !important;
+  text-align: left !important;
+  white-space: normal !important;
+}
+
+.shandu-library td:not(:first-child) > div {
+  white-space: nowrap !important;
+}
+
+.shandu-library tr:hover td:first-child {
+  color: var(--accent) !important;
+}
+
+.shandu-library .paginate {
+  justify-content: flex-start !important;
+  margin-top: 12px !important;
+  color: var(--ink-3) !important;
+}
+
+.shandu-library .paginate button {
+  min-width: 36px;
+  min-height: 36px;
+  color: var(--ink-3) !important;
+}
+
+.shandu-library .paginate .current-page {
+  color: var(--ink) !important;
+  font-weight: 600 !important;
+}
+
+/* The table cuts off an outline, and the text sits at the row's edge. */
+.shandu-library tr:focus-visible {
+  outline: none;
+}
+
+.shandu-library tr:focus-visible td:first-child {
+  color: var(--accent) !important;
+  text-decoration: underline 2px;
+  text-underline-offset: 5px;
+}
+
+.shandu-library table:focus {
+  outline: none !important;
+}

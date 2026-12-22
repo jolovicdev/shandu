@@ -1,0 +1,226 @@
+/* The question. It and the report are set in the serif; everything around
+   them, which is apparatus, in the sans. */
+
+.shandu-ask {
+  gap: 0 !important;
+  padding: clamp(24px, 11vh, 112px) var(--narrow) 0 !important;
+}
+
+.shandu-ask h1 {
+  margin: 0;
+  padding-bottom: 24px;
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: clamp(1.7rem, 4vw, 2.15rem);
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+}
+
+.shandu-composer {
+  gap: 0 !important;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--sheet);
+  box-shadow: 0 1px 2px rgba(24, 33, 47, 0.04), 0 12px 32px -12px rgba(24, 33, 47, 0.1);
+  transition: border-color 0.15s;
+}
+
+.shandu-composer:has(.shandu-question textarea:focus) {
+  border-color: var(--accent);
+}
+
+.shandu-question textarea {
+  padding: 20px 22px 8px !important;
+  border: 0 !important;
+  outline: none !important;
+  background: none !important;
+  box-shadow: none !important;
+  color: var(--ink) !important;
+  font-family: var(--serif) !important;
+  font-size: 1.12rem !important;
+  line-height: 1.55 !important;
+  resize: none !important;
+}
+
+.shandu-actions {
+  justify-content: flex-end !important;
+  padding: 8px 12px 12px !important;
+}
+
+.shandu-actions button {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  padding: 0 20px !important;
+}
+
+/* Closed, Options shares the button's row; open, it takes the card's foot. */
+.shandu-options {
+  margin: -52px 0 0 !important;
+  pointer-events: none;
+}
+
+.shandu-options > .label-wrap,
+.shandu-options > .label-wrap ~ div {
+  pointer-events: auto;
+}
+
+.shandu-options .label-wrap {
+  align-items: center !important;
+  gap: 6px;
+  width: auto !important;
+  height: 40px;
+  margin: 0 0 12px 12px;
+  padding: 0 10px !important;
+}
+
+/* A chevron in place of Gradio's solid triangle. */
+.label-wrap .icon {
+  margin: 0 0 0 2px !important;
+  font-size: 0 !important;
+  transform: none !important;
+}
+
+.label-wrap .icon::before {
+  content: '';
+  display: block;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-style: solid;
+  border-color: var(--ink-3);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.label-wrap.open .icon::before {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+
+.shandu-options .label-wrap > span:first-child {
+  color: var(--ink-3) !important;
+  font-size: 0.92rem !important;
+  font-weight: 400 !important;
+}
+
+.shandu-options .label-wrap:hover > span:first-child {
+  color: var(--ink) !important;
+}
+
+.shandu-options > .label-wrap ~ div {
+  padding: 20px 22px !important;
+  border-top: 1px solid var(--line);
+}
+
+/* Questions to start from */
+
+#shandu-examples {
+  margin-top: 28px !important;
+  padding: 0 !important;
+}
+
+#shandu-examples :is(.label, label),
+#shandu-examples .label svg, .shandu-library .label svg {
+  display: none !important;
+}
+
+#shandu-examples .gallery {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px !important;
+}
+
+#shandu-examples .gallery-item {
+  max-width: 100% !important;
+  padding: 7px 22px !important;
+  border: 0 !important;
+  border-radius: 8px !important;
+  background: none !important;
+  color: var(--ink-3) !important;
+  font-size: 0.95rem !important;
+  line-height: 1.45 !important;
+  text-align: left !important;
+}
+
+#shandu-examples .gallery-item:hover {
+  background: var(--tint) !important;
+  color: var(--ink) !important;
+}
+
+#shandu-examples .gallery-item > div {
+  padding: 0 !important;
+  white-space: normal !important;
+}
+
+/* One thing at a time: asking, then watching the run, then reading the report. */
+
+.shandu-plain:has(.shandu-masthead):has(~ .shandu-reading .shandu-heading) .new {
+  display: inline-flex;
+}
+
+.shandu-ask:has(~ .shandu-run .shandu-progress),
+.shandu-ask:has(~ .shandu-reading .shandu-heading),
+.shandu-run:has(.shandu-progress) ~ .shandu-library,
+.shandu-reading:has(.shandu-heading) ~ .shandu-library,
+.shandu-reading:not(:has(.shandu-heading)) {
+  display: none !important;
+}
+
+/* After a stop or a failure the question comes back, with what happened right under it. */
+.shandu-ask:has(~ .shandu-run .shandu-notice) #shandu-examples {
+  display: none !important;
+}
+
+/* Fields */
+
+/* Gradio wraps neighbouring inputs in one .form; dissolving it lets each input
+   be a grid cell, so no width leaves an orphan on a row of its own. */
+.shandu-option-row {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 16px !important;
+}
+
+.shandu-option-row-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+}
+
+.shandu-option-row > .form {
+  display: contents !important;
+}
+
+.shandu-option-row > *,
+.shandu-option-row > .form > * {
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+:is(.shandu-options, .shandu-settings) :is(label > span, [data-testid="block-info"]) {
+  color: var(--ink-2) !important;
+  font-size: 0.86rem !important;
+  font-weight: 500 !important;
+}
+
+.shandu-options :is(textarea, .container > .wrap) {
+  min-height: 42px !important;
+}
+
+/* Room for the dropdown caret, which long values would run under. */
+:is(.shandu-options, .shandu-settings) input[role="listbox"] {
+  padding-right: 28px !important;
+  text-overflow: ellipsis !important;
+}
+
+:is(.shandu-options, .shandu-settings) ul.options {
+  border: 1px solid var(--line) !important;
+}
+
+.shandu-note,
+.shandu-note p,
+.shandu-settings span.md p {
+  color: var(--ink-3) !important;
+  font-size: 0.84rem !important;
+  line-height: 1.5 !important;
+}

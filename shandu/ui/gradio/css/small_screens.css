@@ -1,0 +1,59 @@
+@media (max-width: 1000px) {
+  .shandu-reading {
+    grid-template-columns: minmax(0, 41rem);
+  }
+
+  /* The report leads on one column; the contents list would push it off screen. */
+  .shandu-rail {
+    position: static;
+    order: 1;
+    margin-top: 32px;
+  }
+
+  .shandu-contents {
+    display: none;
+  }
+
+  .shandu-reading:has(.shandu-heading) ~ .shandu-details {
+    left: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  .shandu-masthead {
+    padding-left: 20px;
+  }
+
+  .shandu-masthead span {
+    display: none;
+  }
+
+  .shandu-settings:not(.open) .toggle-button {
+    margin-right: 20px;
+  }
+
+  .shandu-option-row {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .shandu-tasks li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shandu-library tr {
+    display: grid;
+    padding: 10px 0;
+  }
+
+  .shandu-library td {
+    padding: 2px 0 !important;
+  }
+}
+
+/* A slower turn still shows that work goes on. */
+@media (prefers-reduced-motion: reduce) {
+  .shandu-checklist .is-working .arc,
+  .shandu-progress .is-turning::after {
+    animation-duration: 6s;
+  }
+}

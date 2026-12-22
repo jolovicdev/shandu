@@ -1,26 +1,24 @@
 from __future__ import annotations
 
 import re
+import time
 from collections import deque
-from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from html import escape
-from typing import Any
+from typing import Any, Literal
 
-from ...contracts import CitationEntry, ResearchRunResult, RunEvent
-from ...services.report import FENCE_LINE
-from ..formatting import audit_summary, event_reason, metric_text, rewrite_task_label
-
-_STAGE_WORDS = {
-    "bootstrap": "Starting",
-    "plan": "Planning",
-    "search": "Searching",
-    "synthesize": "Synthesizing",
-    "cite": "Collecting citations",
-    "report": "Writing",
-    "error": "Failed",
-}
+from ...contracts import ResearchRunResult, RunEvent
+from ...services.report import outside_fences
+from ..checklist import Checklist, ItemState
+from ..formatting import (
+    START_TRACES,
+    audit_summary,
+    event_reason,
+    format_cost,
+    metric_text,
+    rewrite_task_label,
+)
 
 # A reference line as the report service writes it: "- **[3] host** - ...".
 _REFERENCE_LINE = re.compile(r"^- (?=\*\*\[(\d+)\])")
@@ -31,70 +29,18 @@ _ACCESS_DATE = re.compile(r"\(accessed (\d{4}-\d{2}-\d{2})\)")
 _MARKER_OR_CODE = re.compile(
     r"(`+).+?\1|\[(?:[^\[\]\n]|\[[^\]]*\])*\]\([^)\n]*\)|\[(\d+)\](?!\()"
 )
-
-
-def _link_marker(match: re.Match[str]) -> str:
-    return f"[[{match[2]}]](#ref-{match[2]})" if match[2] else match[0]
-
-
-# The loop always passes through these five before it completes.
-_STEPS = ("plan", "search", "synthesize", "cite", "write")
-_STAGE_STEP = {"plan": 0, "search": 1, "synthesize": 2, "cite": 3, "report": 4}
-
-_TASK_STATE_CLASS = {
-    "running": "is-running",
-    "completed": "is-complete",
-    "failed": "is-error",
+_RING = (
+    "<svg viewBox='0 0 20 20' aria-hidden='true'><circle class='track' cx='10' cy='10' r='8'/>"
+    "<circle class='arc' cx='10' cy='10' r='8' pathLength='100'/>"
+    "<path d='M6.2 10.3l2.6 2.6 5-5.4'/></svg>"
+)
+_STATE_WORDS: dict[ItemState, str] = {
+    "waiting": "not started",
+    "working": "in progress",
+    "half": "one independent site",
+    "done": "done",
+    "open": "not settled",
 }
-
-
-def _display(value: object) -> str:
-    if value is None:
-        return ""
-    return escape(str(value).strip())
-
-
-def format_cost(amount: float) -> str:
-    return f"${amount:.2f}" if amount >= 1 else f"${amount:.4f}"
-
-
-def _field(label: str, value: object, extra_class: str = "") -> str:
-    text = _display(value)
-    if not text:
-        return ""
-    classes = f"field {extra_class}".strip()
-    return f"<span class='{classes}'>{escape(label)} <b>{text}</b></span>"
-
-
-def _outside_fences(lines: list[str]) -> Iterator[tuple[int, str]]:
-    fence_char = ""
-    fence_len = 0
-    fence_quotes = 0
-    for index, line in enumerate(lines):
-        # The renderer's notion of a fence, so code it left untouched (also
-        # under a list item or in a block quote) is not linked here either.
-        match = FENCE_LINE.match(line)
-        if match:
-            prefix, marker, info = match.group(1), match.group(2), match.group(3)
-            quote_depth = prefix.count(">")
-            if fence_char:
-                if (
-                    quote_depth == fence_quotes
-                    and marker[0] == fence_char
-                    and len(marker) >= fence_len
-                    and not info.strip()
-                ):
-                    fence_char = ""
-                    fence_len = 0
-                    fence_quotes = 0
-                continue
-            if not (marker[0] == "`" and "`" in info):
-                fence_char = marker[0]
-                fence_len = len(marker)
-                fence_quotes = quote_depth
-                continue
-        if not fence_char:
-            yield index, line
 
 
 def _section_headings(lines: list[str]) -> list[tuple[int, str]]:
@@ -102,216 +48,209 @@ def _section_headings(lines: list[str]) -> list[tuple[int, str]]:
     and the section anchors both number from this, so they cannot disagree."""
     return [
         (index, line[3:].strip())
-        for index, line in _outside_fences(lines)
+        for index, line in outside_fences(lines)
         if line.startswith("## ") and line[3:].strip().lower() != "references"
     ]
 
 
-@dataclass(frozen=True, slots=True)
-class RenderBundle:
-    strip_html: str
-    title_html: str
-    contents_html: str
-    feed_html: str
-    task_board_html: str
-    report_markdown: str
-    run_payload: dict[str, Any]
-
-    def as_tuple(self) -> tuple[Any, ...]:
-        return (
-            self.strip_html,
-            self.title_html,
-            self.contents_html,
-            self.feed_html,
-            self.task_board_html,
-            self.report_markdown,
-            self.run_payload,
-        )
+@dataclass(slots=True)
+class _Task:
+    label: str
+    focus: str = ""
+    status: str = "running"
+    searches: int = 0
+    pages: int = 0
 
 
 @dataclass(slots=True)
 class GuiRunState:
-    max_iterations: int = 0
+    """What the page shows of one run: how far it is, then what it wrote."""
+
+    query: str = ""
+    checklist: Checklist = field(default_factory=Checklist)
+    stage: Literal["running", "complete", "stopped", "failed"] = "running"
     run_id: str = ""
-    stage: str = "idle"
-    iteration: int = 0
-    event_count: int = 0
-    started_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
-    metrics: dict[str, Any] = field(default_factory=dict)
-    entries: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=60))
-    task_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
-    _active_task_key: dict[str, str] = field(default_factory=dict)
-    report_markdown: str = ""
-    citations: list[CitationEntry] = field(default_factory=list)
-    run_stats: dict[str, Any] = field(default_factory=dict)
-    errors: list[str] = field(default_factory=list)
+    error: str = ""
     error_detail: str = ""
+    can_continue: bool = True
+    # When a run was started: a clock while it works, a date once it is stored.
+    clock_start: float = field(default_factory=time.time)
+    started: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)
+    # Keyed by iteration too: a planner may number each iteration's tasks afresh.
+    tasks: dict[tuple[int, str], _Task] = field(default_factory=dict)
+    log: deque[str] = field(default_factory=lambda: deque(maxlen=200))
+    result: ResearchRunResult | None = None
 
     def apply_event(self, event: RunEvent) -> None:
-        now = datetime.now().strftime("%H:%M:%S")
-        self.event_count += 1
-        # Recoverable warnings/trace failures emit stage="error" while the run
-        # continues; terminal errors set stage="error" in apply_error().
-        if event.stage != "error":
-            self.stage = event.stage
-        if event.iteration is not None:
-            self.iteration = event.iteration + 1
-        if event.metrics:
-            self.metrics.update(event.metrics)
-            model_calls = event.metrics.get("agent_model_calls")
-            if isinstance(model_calls, int) and model_calls > 0:
-                self.run_stats["agent_model_calls"] = model_calls
-        run_id = event.payload.get("run_id") or event.metrics.get("run_id")
-        if run_id:
-            self.run_id = str(run_id)
-
-        task_id = str(event.payload.get("task_id", "")).strip()
-        query = str(
-            event.payload.get("query", "") or event.metrics.get("query", "")
-        ).strip()
-        url = str(event.payload.get("url", "")).strip()
-        reason = event_reason(event.payload)
-
-        task_label = ""
+        self.checklist.apply(event)
+        self.metrics.update(event.metrics)
+        self.run_id = str(event.metrics.get("run_id") or self.run_id)
+        task_id = str(event.payload.get("task_id", ""))
+        label = ""
         if task_id:
-            task = self._task(
-                task_id, now, default_status="queued", focus=event.payload.get("focus")
+            task = self.tasks.setdefault(
+                (event.iteration or 0, task_id), _Task(f"Subagent {len(self.tasks) + 1}")
             )
-            task_label = str(task["Label"])
-            task["Last Update"] = now
-            trace_type = str(event.metrics.get("trace_type", "")).strip()
-            if event.message == f"Task {task_id} started":
-                task["Status"] = "running"
-            elif (
-                event.message == f"Task {task_id} completed"
-                or "tasks_completed" in event.metrics
-            ):
-                task["Status"] = "completed"
-            if event.stage == "error" and not trace_type:
-                task["Status"] = "failed"
-            if event.payload.get("focus") and not task["Focus"]:
-                task["Focus"] = str(event.payload["focus"])
-            if "evidence" in event.metrics:
-                task["Evidence"] = str(event.metrics["evidence"])
-            if trace_type:
-                if query:
-                    task["Last Query"] = query
-                if "hits" in event.metrics:
-                    task["Hits"] = str(event.metrics["hits"])
-                if "scraped" in event.metrics:
-                    task["Scraped"] = str(
-                        int(task["Scraped"] or 0) + int(event.metrics["scraped"] or 0)
-                    )
+            label = task.label
+            self._apply_to_task(task, event)
+        if event.metrics.get("trace_type") not in START_TRACES:
+            self.log.appendleft(self._log_line(event, task_id, label))
 
-        self.entries.append(
-            {
-                "time": now,
-                "task": task_id,
-                "label": task_label,
-                "message": event.message,
-                "metrics": metric_text(event.metrics, citations_label="citations"),
-                "reason": reason,
-                "query": query,
-                "url": url,
-            }
+    @staticmethod
+    def _apply_to_task(task: _Task, event: RunEvent) -> None:
+        trace = event.metrics.get("trace_type")
+        task.focus = task.focus or str(event.payload.get("focus", ""))
+        if trace == "query_completed":
+            task.searches += 1
+        elif trace == "scrape_completed":
+            task.pages += int(event.metrics.get("scraped") or 0)
+        elif trace is None and event.stage == "error":
+            task.status = "failed"
+        elif "tasks_completed" in event.metrics:
+            task.status = "done"
+
+    @staticmethod
+    def _log_line(event: RunEvent, task_id: str, label: str) -> str:
+        query = event.metrics.get("query")
+        details = [
+            metric_text(event.metrics),
+            event_reason(event.payload),
+            f"“{query}”" if query else "",
+            str(event.payload.get("url", "")),
+        ]
+        meta = "".join(f"<small>{escape(text)}</small>" for text in details if text)
+        failed = " class='is-error'" if event.stage == "error" else ""
+        message = escape(rewrite_task_label(event.message, task_id, label))
+        return (
+            f"<li{failed}><time>{datetime.now():%H:%M:%S}</time><p>{message}{meta}</p></li>"
         )
 
-    def apply_result(self, result: ResearchRunResult) -> None:
+    def finish(self, result: ResearchRunResult) -> None:
+        self.stage = "complete"
+        self.result = result
         self.run_id = result.run_id
-        self.report_markdown = result.report_markdown
-        self.citations = result.citations
-        self.run_stats = result.run_stats
         self.metrics.update(result.run_stats)
 
-    def apply_error(self, message: str, detail: str = "") -> None:
-        self.errors.append(message)
-        self.error_detail = detail
-        self.stage = "error"
-        self._halt_open_tasks()
+    def stop(self) -> None:
+        self._halt("stopped")
 
-    def apply_stopped(self) -> None:
-        self.stage = "stopped"
-        self._halt_open_tasks()
+    def fail(self, message: str, detail: str = "", *, can_continue: bool = True) -> None:
+        self.error, self.error_detail, self.can_continue = message, detail, can_continue
+        self._halt("failed")
 
-    def _halt_open_tasks(self) -> None:
-        for task in self.task_rows.values():
-            if task["Status"] in ("queued", "running"):
-                task["Status"] = "stopped"
+    def _halt(self, stage: Literal["stopped", "failed"]) -> None:
+        self.stage = stage
+        for task in self.tasks.values():
+            if task.status == "running":
+                task.status = "stopped"
 
-    def strip_html(self, running: bool) -> str:
-        if self.stage == "idle" and not self.errors:
-            return ""
-        tone = "running" if running else self.stage
-        label = _STAGE_WORDS.get(self.stage, self.stage.replace("_", " ").capitalize())
-        fields = [
-            _field("iteration", self._iteration_label(running)),
-            _field("evidence", self._evidence_count() or ""),
-            _field("pages", self._scraped_pages() or ""),
-            _field("sources", self._citation_count() or ""),
-            _field("citation checks", audit_summary(self.run_stats.get("citation_audit"))),
-            _field("model calls", self._model_calls()),
-            _field("cost", self._cost_summary()),
-            _field("run", self.run_id[:8], extra_class="run"),
-        ]
-        strip = (
-            f"<section class='shandu-strip is-{escape(tone)}'>"
-            f"<span class='stage'>{escape(label)}</span>"
-            f"{''.join(fields)}"
-            "</section>"
-        )
-        if running or self.stage == "complete":
-            strip += self._steps_html()
-        if self.stage == "stopped" and self.run_id:
-            run = escape(self.run_id[:8])
-            strip += (
-                "<p class='shandu-stop-note'>Progress up to the last finished iteration is "
-                f"saved as run {run}. Continue it with <code>shandu resume {run}</code>.</p>"
+    @property
+    def resumable(self) -> bool:
+        return self.stage in ("stopped", "failed") and bool(self.run_id) and self.can_continue
+
+    def progress_html(self) -> str:
+        """The question with its checklist while the run works, or why it ended early."""
+        if self.stage == "running":
+            # Between tasks no line of the list turns, so the status does.
+            idle = all(state != "working" for _, state in self.checklist.items())
+            return (
+                "<section class='shandu-progress is-running'>"
+                f"<h1>{escape(self.query)}</h1>"
+                f"<p class='now{' is-turning' if idle else ''}'>"
+                f"<span>{escape(self.checklist.status)}</span>"
+                f"<time data-started='{self.clock_start:.0f}'></time></p>"
+                f"{self._checklist_html()}</section>"
             )
-        if not self.errors:
-            return strip
-        faults = "".join(
-            f"<p class='shandu-fault'>{escape(message)}</p>"
-            for message in self.errors[-2:]
-        )
-        if self.error_detail:
-            faults += f"<p class='shandu-fault-detail'>{escape(self.error_detail)}</p>"
-        return strip + faults
-
-    def _steps_html(self) -> str:
-        active = len(_STEPS) if self.stage == "complete" else _STAGE_STEP.get(self.stage)
-        items = []
-        for index, label in enumerate(_STEPS):
-            state = ""
-            if active is not None:
-                if index < active:
-                    state = " class='is-done'"
-                elif index == active:
-                    state = " class='is-live'"
-            items.append(f"<li{state}>{label}</li>")
-        return f"<ol class='shandu-steps'>{''.join(items)}</ol>"
-
-    def title_html(self) -> str:
-        for _, line in _outside_fences(self.report_markdown.splitlines()):
-            if line.startswith("# "):
-                title = line[2:].strip()
-                return f"<h1 class='shandu-doc-title'>{escape(title)}</h1>" if title else ""
+        if self.stage == "stopped":
+            # A run opened from the list is not the question in the box above.
+            question = f"<b>{escape(self.query)}</b>" if self.started else ""
+            kept = (
+                " The plan and every finished round are kept; "
+                "continuing searches the unfinished round again."
+                if self.run_id
+                else ""
+            )
+            return f"<p class='shandu-notice'>{question}{self.error or 'Stopped.'}{kept}</p>"
+        if self.stage == "failed":
+            detail = f"<small>{escape(self.error_detail)}</small>" if self.error_detail else ""
+            return f"<p class='shandu-notice is-error'>{escape(self.error)}{detail}</p>"
         return ""
 
+    def _checklist_html(self) -> str:
+        # Every event draws the list anew. A turn takes one second, so starting
+        # each ring at the current fraction of one keeps its spin unbroken.
+        turn = f"--turn: -{time.time() % 1:.2f}s"
+        items = "".join(
+            f"<li class='is-{state}'>{_RING}<span>{escape(text)}"
+            # What half a circle means is not plain to see, so it is said.
+            f"<i{'' if state == 'half' else " class='sr-only'"}> ({_STATE_WORDS[state]})</i></span></li>"
+            for text, state in self.checklist.items()
+        )
+        return f"<ul class='shandu-checklist' style='{turn}'>{items}</ul>"
+
+    def heading_html(self) -> str:
+        """The report's title, and in a sentence what stands behind it."""
+        if self.result is None:
+            return ""
+        title = next(
+            (
+                line[2:].strip()
+                for _, line in outside_fences(self.result.report_markdown.splitlines())
+                if line.startswith("# ")
+            ),
+            self.result.request.query,
+        )
+        return (
+            f"<header class='shandu-heading'><h1>{escape(title)}</h1>"
+            f"<p>{escape(self._standing())}</p></header>"
+        )
+
+    def _standing(self) -> str:
+        sources = self.metrics.get("citation_count", 0)
+        audit = self.metrics.get("citation_audit") or {}
+        supported, unchecked = audit.get("supported", 0), audit.get("unchecked", 0)
+        kept = supported + audit.get("partial", 0) + unchecked
+        sentences = [f"{sources} source{'' if sources == 1 else 's'}."]
+        if kept:
+            removed = audit.get("unsupported", 0)
+            rest = f", {unchecked} not checked" if unchecked else ""
+            rest += f", {removed} removed" if removed else ""
+            sentences.append(f"{supported} of {kept} citations fully supported{rest}.")
+        if self.metrics.get("stopped_at_cost_budget"):
+            sentences.append("Research stopped at its budget.")
+        if self.started:
+            sentences.append(f"{self.started}.".replace(" ", "\N{NO-BREAK SPACE}"))
+        return " ".join(sentences)
+
     def body_markdown(self) -> str:
-        """The report without its title, which renders on its own so the
-        contents list can sit under it. Sections carry anchors the contents
-        link to, and each citation marker links to its reference."""
-        lines = self.report_markdown.splitlines()
-        for index, line in _outside_fences(lines):
+        """The report without its title. Sections carry anchors the contents
+        link to, and each citation marker names and links to its reference."""
+        if self.result is None:
+            return ""
+        # A quote would end the link's title, and a pipe the table cell around it.
+        names = {
+            str(entry.citation_id): re.sub(
+                r'["|\\\[\]]+', " ", f"{entry.title} ({entry.publisher})"
+            )
+            for entry in self.result.citations
+        }
+
+        def link_marker(match: re.Match[str]) -> str:
+            number = match[2]
+            if not number:
+                return match[0]
+            return f'[[{number}]](#ref-{number} "{names.get(number, "")}")'
+
+        lines = self.result.report_markdown.splitlines()
+        for index, line in outside_fences(lines):
             if line.startswith("# "):
                 del lines[index]
                 break
         for number, (index, _) in enumerate(_section_headings(lines), start=1):
             lines[index] = f"## <a id='section-{number}'></a>{lines[index][3:]}"
         in_references = False
-        for index, line in _outside_fences(lines):
+        for index, line in outside_fences(lines):
             if line.startswith("## "):
                 in_references = line[3:].strip().lower() == "references"
             elif in_references:
@@ -320,205 +259,67 @@ class GuiRunState:
                     lambda match: f"- <a id='ref-{match[1]}'></a>", line
                 )
             else:
-                lines[index] = _MARKER_OR_CODE.sub(_link_marker, line)
+                # A word joiner keeps adjacent markers on one line.
+                lines[index] = _MARKER_OR_CODE.sub(link_marker, line).replace(")[[", ")\u2060[[")
         return "\n".join(lines).lstrip("\n")
 
     def contents_html(self) -> str:
-        sections = [
-            title for _, title in _section_headings(self.report_markdown.splitlines())
-        ]
-        if len(sections) < 3:
+        if self.result is None:
+            return ""
+        headings = _section_headings(self.result.report_markdown.splitlines())
+        if len(headings) < 3:
             return ""
         items = "".join(
-            f"<li><a href='#section-{number}'>{escape(section)}</a></li>"
-            for number, section in enumerate(sections, start=1)
+            f"<li><a href='#section-{number}'>{escape(title)}</a></li>"
+            for number, (_, title) in enumerate(headings, start=1)
         )
-        return (
-            "<nav class='shandu-contents'>"
-            "<h3>Contents</h3>"
-            f"<ol>{items}</ol>"
-            "</nav>"
-        )
+        return f"<nav class='shandu-contents' aria-label='Contents'><ol>{items}</ol></nav>"
 
-    def event_feed_html(self) -> str:
-        if not self.entries:
-            return ""
-        items = []
-        for entry in reversed(self.entries):
-            meta = [
-                text
-                for text in (
-                    entry["metrics"],
-                    entry.get("reason", ""),
-                    f"“{entry['query']}”" if entry["query"] else "",
-                    entry["url"],
-                )
-                if text
-            ]
-            items.append(
-                "<li>"
-                f"<time>{_display(entry['time'])}</time>"
-                f"<p>{_display(self._readable(entry['message'], entry['task'], entry.get('label', '')))}</p>"
-                + (f"<span class='meta'>{escape(' · '.join(meta))}</span>" if meta else "")
-                + "</li>"
-            )
-        return (
-            "<section class='shandu-feed'>"
-            "<h3>Events</h3>"
-            f"<ol>{''.join(items)}</ol>"
-            "</section>"
-        )
-
-    def task_board_html(self) -> str:
-        if not self.task_rows:
-            return ""
-        rows: list[str] = []
-        for item in self.task_rows.values():
-            status = str(item["Status"]).strip().lower()
-            state_class = _TASK_STATE_CLASS.get(status, "")
-            facts = "".join(
-                f"<div><dt>{escape(label)}</dt><dd>{_display(item[key])}</dd></div>"
-                for label, key in (
-                    ("results", "Hits"),
-                    ("pages", "Scraped"),
-                    ("evidence", "Evidence"),
-                )
-                if _display(item[key])
-            )
-            query = _display(item["Last Query"])
-            rows.append(
-                "<li>"
-                "<div class='head'>"
-                f"<span class='id'>{_display(item['Label'])}</span>"
-                f"<span class='state {state_class}'>{_display(item['Status'])}"
-                f" <time>{_display(item['Last Update'])}</time></span>"
-                "</div>"
-                f"<p>{_display(item['Focus'])}</p>"
-                + (f"<dl>{facts}</dl>" if facts else "")
-                + (f"<span class='meta'>“{query}”</span>" if query else "")
-                + "</li>"
-            )
-        return (
-            "<section class='shandu-tasks'>"
-            "<h3>Subagents</h3>"
-            f"<ol>{''.join(rows)}</ol>"
-            "</section>"
-        )
-
-    def run_payload(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "stage": self.stage,
-            "iteration": self.iteration,
-            "events": self.event_count,
-            "metrics": self.metrics,
-            "run_stats": self.run_stats,
-            "errors": self.errors,
-            "started_at": self.started_at,
+    def details_html(self) -> str:
+        """The run's numbers, its subagents, and its log, for whoever wants them."""
+        cost = self.metrics.get("usd_spent")
+        facts = {
+            "Cost": format_cost(cost, self.metrics.get("unpriced_model_calls")) if cost else "",
+            "Model calls": self.metrics.get("agent_model_calls"),
+            "Rounds of research": self.metrics.get("iterations"),
+            "Pages and snippets kept": self.metrics.get("evidence_count"),
+            "Citation checks": audit_summary(self.metrics.get("citation_audit")),
+            "Run": self.run_id[:8],
         }
-
-    def render(self, running: bool) -> RenderBundle:
-        return RenderBundle(
-            strip_html=self.strip_html(running=running),
-            title_html=self.title_html(),
-            contents_html=self.contents_html(),
-            feed_html=self.event_feed_html(),
-            task_board_html=self.task_board_html(),
-            report_markdown=self.body_markdown(),
-            run_payload=self.run_payload(),
+        rows = "".join(
+            f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>"
+            for label, value in facts.items()
+            if value
+        )
+        tasks = "".join(
+            f"<li class='is-{task.status}'><b>{task.label}<small>{task.status}</small></b>"
+            f"<p>{escape(task.focus)}</p>"
+            f"<small>{task.searches} searches<br>{task.pages} pages</small></li>"
+            for task in self.tasks.values()
+        )
+        return (
+            f"<dl class='shandu-facts'>{rows}</dl>"
+            + self._coverage_html()
+            + (f"<h3>Subagents</h3><ol class='shandu-tasks'>{tasks}</ol>" if tasks else "")
+            + (f"<h3>Log</h3><ol class='shandu-log'>{''.join(self.log)}</ol>" if self.log else "")
         )
 
-    def _task(
-        self,
-        task_id: str,
-        now: str,
-        default_status: str,
-        focus: object = "",
-    ) -> dict[str, Any]:
-        key = self._active_task_key.get(task_id, task_id)
-        existing = self.task_rows.get(key)
-        if existing is not None and existing.get("Iteration") == self.iteration:
-            return existing
-        if existing is not None:
-            key = f"{task_id}#{self.iteration}"
-        self._active_task_key[task_id] = key
-        return self.task_rows.setdefault(
-            key,
-            {
-                "Iteration": self.iteration,
-                "Label": f"Subagent {len(self.task_rows) + 1}",
-                "Status": default_status,
-                "Focus": str(focus or ""),
-                "Last Query": "",
-                "Hits": "",
-                "Scraped": "",
-                "Evidence": "",
-                "Last Update": now,
-            },
-        )
-
-    def _readable(self, message: str, task_id: str, label: str = "") -> str:
-        """Engine messages carry raw task ids; the board labels them by arrival."""
-        resolved = label
-        if not resolved and task_id:
-            key = self._active_task_key.get(task_id, task_id)
-            task = self.task_rows.get(key)
-            if task:
-                resolved = str(task["Label"])
-        return rewrite_task_label(message, task_id, resolved)
-
-    def _scraped_pages(self) -> int:
-        return sum(
-            int(task["Scraped"])
-            for task in self.task_rows.values()
-            if str(task["Scraped"]).isdigit()
-        )
-
-    def _iteration_label(self, running: bool) -> str:
-        # The live counter tracks the current loop; the finished run has a total.
-        total = self.run_stats.get("iterations")
-        if isinstance(total, int) and not running:
-            return str(total)
-        if not self.iteration:
+    def _coverage_html(self) -> str:
+        if self.result is None or not self.result.iteration_summaries:
             return ""
-        if running and self.max_iterations:
-            return f"{self.iteration} of {self.max_iterations}"
-        return str(self.iteration)
-
-    def _evidence_count(self) -> object:
-        # Events carry per-task counts; the finished run carries the total.
-        if "evidence_count" in self.run_stats:
-            return self.run_stats["evidence_count"]
-        return sum(
-            int(task["Evidence"])
-            for task in self.task_rows.values()
-            if str(task["Evidence"]).isdigit()
+        matrix = self.result.iteration_summaries[-1].coverage_matrix
+        states: dict[str, ItemState] = {"strong": "done", "moderate": "half"}
+        labels = (self.result.brief.labels if self.result.brief else []) or [
+            item.question for item in matrix
+        ]
+        items = "".join(
+            f"<li class='is-{states.get(item.strength, 'open')}'>{_RING}"
+            f"<span title='{escape(item.question)}'>{escape(label)}</span></li>"
+            for label, item in zip(labels, matrix)
         )
-
-    def _citation_count(self) -> int:
-        count = self.run_stats.get("citation_count")
-        if isinstance(count, int):
-            return count
-        return len(self.citations)
-
-    def _model_calls(self) -> int | None:
-        value = self.run_stats.get(
-            "agent_model_calls", self.metrics.get("agent_model_calls")
+        return (
+            "<h3>How well each part is settled</h3>"
+            "<p class='shandu-note'>Checked: two or more independent, credible sites agree. "
+            "Half: one does. Empty: none.</p>"
+            f"<ul class='shandu-checklist is-small'>{items}</ul>"
         )
-        if isinstance(value, int) and value > 0:
-            return value
-        return None
-
-    def _cost_summary(self) -> str:
-        cost = self.run_stats.get("usd_spent")
-        if isinstance(cost, (int, float)) and float(cost) > 0:
-            return format_cost(float(cost))
-        metered_calls = self.run_stats.get(
-            "metered_calls", self.run_stats.get("llm_calls")
-        )
-        model_calls = self._model_calls()
-        if isinstance(metered_calls, int) and metered_calls > 0:
-            if isinstance(model_calls, int) and metered_calls < model_calls:
-                return f"{metered_calls}/{model_calls} calls metered"
-            return f"{metered_calls} calls metered"
-        return ""

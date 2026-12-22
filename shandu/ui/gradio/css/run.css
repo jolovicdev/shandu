@@ -1,0 +1,203 @@
+/* The run: the question, and the list of what has to be done to answer it */
+
+.shandu-run {
+  gap: 28px !important;
+  padding: 0 var(--narrow) !important;
+}
+
+.shandu-run:has(.shandu-progress) {
+  padding-top: clamp(16px, 7vh, 72px) !important;
+}
+
+.shandu-run > button {
+  align-self: flex-start;
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  padding: 0 18px !important;
+}
+
+.shandu-progress h1 {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: clamp(1.5rem, 3.4vw, 1.9rem);
+  font-weight: 400;
+  line-height: 1.28;
+  letter-spacing: -0.014em;
+  text-wrap: balance;
+}
+
+.shandu-progress .now {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  margin: 14px 0 0;
+  padding: 0 0 26px;
+  font-size: 0.95rem;
+}
+
+.shandu-progress .now span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shandu-progress .is-turning::after {
+  content: '';
+  flex: none;
+  order: 1;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  margin-right: -14px;
+  /* No shorthand: where a longhand overrides part of one that names a
+     variable, Gradio's rewriting of the sheet drops the shorthand. */
+  border-style: solid;
+  border-width: 2px;
+  border-color: var(--accent) var(--line) var(--line);
+  border-radius: 50%;
+  animation: shandu-turn 1s linear infinite;
+}
+
+.shandu-progress .now span {
+  margin-right: auto;
+}
+
+.shandu-progress time {
+  order: 2;
+  font-variant-numeric: tabular-nums;
+}
+
+.shandu-checklist {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shandu-checklist li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 14px;
+  margin: 0;
+  padding: 10px 0;
+  font-size: 1rem;
+  line-height: 1.45;
+}
+
+/* Gradio colors every element inside its HTML, so the text is named here. */
+.shandu-checklist li > span,
+.shandu-progress .now > * {
+  color: var(--ink-3);
+}
+
+.shandu-checklist :is(.is-working, .is-done, .is-half) > span {
+  color: var(--ink);
+}
+
+.shandu-checklist i {
+  color: var(--ink-3);
+  font-style: normal;
+}
+
+.shandu-checklist svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke-width: 2;
+}
+
+.shandu-checklist .track {
+  stroke: var(--line);
+}
+
+/* The arc is the part of the circle that is filled; pathLength makes it a percentage. */
+.shandu-checklist .arc {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  opacity: 0;
+  transform: rotate(-90deg);
+  transform-origin: center;
+}
+
+.shandu-checklist path {
+  stroke: var(--page);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+}
+
+.shandu-checklist .is-half .arc {
+  opacity: 1;
+  stroke-dasharray: 50 100;
+}
+
+.shandu-checklist .is-working .arc {
+  opacity: 1;
+  stroke-dasharray: 26 100;
+  animation: shandu-turn 1s linear var(--turn, 0s) infinite;
+}
+
+.shandu-checklist .is-done .track {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.shandu-checklist .is-done path {
+  opacity: 1;
+}
+
+@keyframes shandu-turn {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}
+
+.shandu-checklist.is-small li {
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 12px;
+  padding: 6px 0;
+  font-size: 0.92rem;
+}
+
+.shandu-checklist.is-small svg {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.shandu-notice {
+  margin: 28px 0 0;
+  padding: 14px 18px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--ink-2);
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.shandu-notice.is-error {
+  color: var(--error);
+}
+
+.shandu-notice b {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.shandu-notice small {
+  display: block;
+  margin-top: 6px;
+  color: var(--ink-2);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}

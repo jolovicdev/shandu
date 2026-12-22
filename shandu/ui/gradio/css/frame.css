@@ -1,0 +1,142 @@
+:root {
+  --sans: 'Hanken Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --serif: Literata, Charter, 'Iowan Old Style', Georgia, serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* The question and the reports list share a narrow column; a run gets a wide one. */
+  --narrow: max(20px, calc((100% - 720px) / 2));
+  --wide: max(20px, calc((100% - 1080px) / 2));
+}
+
+/* Gradio's frame: Shandu draws its own surfaces. */
+
+.gradio-container {
+  /* Gradio hides what overflows, which would keep the contents from sticking. */
+  overflow: clip !important;
+  font-family: var(--sans) !important;
+  font-size: 15px !important;
+}
+
+.gradio-container .main.fillable {
+  padding: 0 !important;
+}
+
+.gradio-container main.contain {
+  max-width: none !important;
+  padding: 0 0 96px !important;
+}
+
+.gradio-container main.contain > .column {
+  gap: 0 !important;
+}
+
+.gradio-container .block,
+.gradio-container .form,
+.gradio-container .panel {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.shandu-plain,
+.shandu-plain .html-container {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.shandu-plain:empty,
+.shandu-plain .html-container:empty {
+  display: none !important;
+}
+
+/* Gradio marks streaming blocks with an accent border; the run's numbers
+   update on every event, so the border would strobe. */
+.gradio-container .generating,
+.gradio-container .pending {
+  border: 0 !important;
+  box-shadow: none !important;
+  animation: none !important;
+}
+
+.gradio-container footer {
+  color: var(--ink-3) !important;
+}
+
+.gradio-container footer .divider {
+  display: none !important;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--page);
+}
+
+:is(button, a, summary):focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px !important;
+}
+
+.gradio-container input:is([type=checkbox], [type=range]):focus-visible {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 3px !important;
+}
+
+/* Their boxes cut off what lies outside them. */
+:is(.label-wrap, .gallery-item):focus-visible {
+  border-radius: 8px;
+  outline-offset: -2px !important;
+}
+
+.gradio-container button:is(.primary, .secondary) {
+  min-height: 40px !important;
+  border-radius: 8px !important;
+  font-size: 0.95rem !important;
+  font-weight: 500 !important;
+}
+
+/* Masthead */
+
+.shandu-masthead {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  height: 72px;
+  padding: 0 128px 0 28px;
+}
+
+.shandu-masthead a {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  color: var(--ink);
+  font-size: 1.05rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* The tricolor. Its white band shows by the edge around the mark. */
+.shandu-masthead i {
+  width: 18px;
+  height: 12px;
+  border-radius: 1px;
+  background: linear-gradient(#c6363c 33.3%, #0c4076 33.3% 66.6%, #fff 66.6%);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.shandu-masthead .new {
+  display: none;
+  color: var(--accent);
+  font-size: 0.92rem;
+  font-weight: 500;
+}
+
+.shandu-masthead .new:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.shandu-masthead span {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 0.88rem;
+}

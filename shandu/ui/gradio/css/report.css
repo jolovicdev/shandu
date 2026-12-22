@@ -1,0 +1,257 @@
+/* Reading: the contents beside the report */
+
+.shandu-reading {
+  display: grid !important;
+  grid-template-columns: 220px minmax(0, 41rem);
+  justify-content: center;
+  align-items: start !important;
+  gap: 0 64px !important;
+  padding: clamp(16px, 5vh, 52px) 20px 0 !important;
+}
+
+.shandu-reading > .column {
+  min-width: 0 !important;
+}
+
+.shandu-rail {
+  position: sticky;
+  top: 28px;
+  gap: 24px !important;
+  flex-wrap: nowrap !important;
+  max-height: calc(100vh - 56px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.shandu-contents ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shandu-contents li {
+  margin: 0;
+}
+
+.shandu-contents a {
+  display: block;
+  text-align: left;
+  padding: 6px 0;
+  color: var(--ink-3);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  text-decoration: none;
+}
+
+.shandu-contents a:hover {
+  color: var(--accent);
+}
+
+.shandu-download {
+  align-self: flex-start !important;
+  flex: 0 0 auto !important;
+  width: auto !important;
+}
+
+/* The report */
+
+.shandu-report {
+  gap: 0 !important;
+}
+
+.shandu-heading h1 {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: clamp(1.6rem, 3.2vw, 2.1rem);
+  font-weight: 400;
+  line-height: 1.22;
+  letter-spacing: -0.016em;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.shandu-heading p {
+  margin: 14px 0 0;
+  padding-bottom: 32px;
+  color: var(--ink-3);
+  font-size: 0.92rem;
+}
+
+.shandu-prose .md {
+  color: var(--ink-2) !important;
+  font-family: var(--serif) !important;
+  font-size: 1.05rem !important;
+  line-height: 1.7 !important;
+}
+
+.shandu-prose :is(h2, h3, h4) {
+  color: var(--ink) !important;
+  font-family: var(--serif) !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.01em !important;
+  line-height: 1.3 !important;
+  text-wrap: balance;
+}
+
+.shandu-prose h2 {
+  margin: 44px 0 12px !important;
+  font-size: 1.3rem !important;
+}
+
+.shandu-prose h3 {
+  margin: 32px 0 10px !important;
+  font-size: 1.1rem !important;
+}
+
+.shandu-prose .md > :first-child {
+  margin-top: 0 !important;
+}
+
+.shandu-prose :is(p, ul, ol, pre, blockquote, table) {
+  margin: 0 0 18px !important;
+}
+
+.shandu-prose :is(ul, ol) {
+  padding-left: 22px !important;
+  list-style-position: outside !important;
+}
+
+.shandu-prose .md > ul {
+  list-style-type: disc !important;
+}
+
+.shandu-prose li {
+  margin: 0 0 8px !important;
+}
+
+.shandu-prose li::marker {
+  color: var(--ink-3);
+}
+
+.shandu-prose strong {
+  color: var(--ink) !important;
+  font-weight: 600 !important;
+}
+
+.shandu-prose a {
+  color: var(--accent) !important;
+  text-decoration: underline !important;
+  text-decoration-thickness: 1px !important;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+/* A citation sits in every sentence, so it is set small and without a rule. */
+.shandu-prose a[href^="#ref-"] {
+  border-radius: 4px;
+  font-family: var(--sans);
+  font-size: 0.76em;
+  font-weight: 500;
+  text-decoration: none !important;
+  white-space: nowrap;
+}
+
+.shandu-prose a[href^="#ref-"]:hover {
+  background: var(--tint);
+  box-shadow: 0 0 0 3px var(--tint);
+}
+
+.shandu-prose blockquote {
+  padding: 2px 0 2px 18px !important;
+  border-left: 4px solid var(--line) !important;
+  color: var(--ink-2) !important;
+}
+
+.shandu-prose code {
+  font-family: var(--mono) !important;
+  font-size: 0.86em !important;
+}
+
+.shandu-prose :not(pre) > code {
+  padding: 1px 5px !important;
+  border: 0 !important;
+  border-radius: 4px;
+  background: var(--tint) !important;
+  color: var(--ink) !important;
+  overflow-wrap: anywhere;
+}
+
+.shandu-prose pre code {
+  font-size: 0.86rem !important;
+}
+
+.shandu-prose pre {
+  padding: 16px 18px !important;
+  border: 0 !important;
+  border-radius: 8px !important;
+  background: var(--tint) !important;
+  overflow-x: auto !important;
+  line-height: 1.5 !important;
+}
+
+/* A wide table scrolls in place instead of widening the page. A shadow marks
+   the side that holds more: the page's color covers it once that side is reached. */
+.shandu-prose table {
+  display: block;
+  background:
+    linear-gradient(to right, var(--page) 40%, transparent) left / 48px 100% no-repeat local,
+    linear-gradient(to left, var(--page) 40%, transparent) right / 48px 100% no-repeat local,
+    linear-gradient(to right, var(--line), transparent) left / 14px 100% no-repeat scroll,
+    linear-gradient(to left, var(--line), transparent) right / 14px 100% no-repeat scroll !important;
+  border: 0 !important;
+  font-family: var(--sans) !important;
+  font-size: 0.94rem !important;
+  line-height: 1.45 !important;
+  overflow-x: auto;
+}
+
+.shandu-prose tr {
+  border: 0 !important;
+  background: none !important;
+}
+
+.shandu-prose :is(th, td) {
+  padding: 9px 18px 9px 0 !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  text-align: left !important;
+  vertical-align: top;
+  word-break: normal !important;
+}
+
+.shandu-prose th {
+  border-bottom: 1px solid var(--ink-3) !important;
+  color: var(--ink) !important;
+  font-weight: 600 !important;
+}
+
+/* The reference list comes last. Its numbers hang so they form a column. */
+.shandu-prose .md > ul:last-child:has(a[id^="ref-"]) {
+  padding-left: 0 !important;
+  list-style: none !important;
+}
+
+.shandu-prose .md > ul:last-child:has(a[id^="ref-"]) li {
+  padding-left: 2.2em !important;
+  font-family: var(--sans);
+  font-size: 0.92rem !important;
+  line-height: 1.5 !important;
+  overflow-wrap: anywhere;
+  text-indent: -2.2em !important;
+}
+
+.shandu-prose li:has(> a[id^="ref-"]:target) {
+  border-radius: 4px;
+  background: var(--tint) !important;
+  box-shadow: 0 0 0 8px var(--tint);
+}
+
+.shandu-prose a[id] {
+  scroll-margin-top: 32px;
+  text-decoration: none !important;
+}
+
+.shandu-date {
+  white-space: nowrap;
+}

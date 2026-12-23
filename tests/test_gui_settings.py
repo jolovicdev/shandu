@@ -9,7 +9,7 @@ import pytest
 
 from shandu.config import Config, config
 from shandu.runtime.models import api_key
-from shandu.ui.gradio import actions, settings
+from shandu.ui.gradio import actions, layout, settings
 
 _FORM = {
     "model": "deepseek:deepseek-flash",
@@ -184,8 +184,21 @@ def test_save_says_whether_the_key_is_in_place(monkeypatch) -> None:
     assert managed.endswith("its provider manages the key.")
 
 
+def test_reloading_the_settings_clears_a_key_typed_for_another_model() -> None:
+    demo = layout.build_gui()
+    labels = [
+        [getattr(output, "label", None) for output in handler.outputs]
+        for handler in demo.fns.values()
+        if getattr(handler.fn, "__name__", "") == "load_settings"
+    ]
+    model, key, *_ = actions.load_settings()
+
+    assert len(labels) == 2 and all(names[:2] == ["Model", "API key"] for names in labels)
+    assert (model, key) == ("deepseek:deepseek-flash", "")
+
+
 def test_the_save_button_clears_the_typed_key_and_shows_what_was_saved() -> None:
-    message, key_field, model, _, max_tokens, *_, masthead = actions.save_action(
+    message, model, key_field, _, max_tokens, *_, masthead = actions.save_action(
         "openai:gpt-5", "sk-secret", 0.2, 0, 2, 3, "auto", "adaptive", 8, 6
     )
     refused, *unchanged = actions.save_action(

@@ -112,7 +112,7 @@ def save_action(
         max_pages_per_task=pages_value,
     )
     # The fields show what was saved, which can differ from what was typed.
-    return (message, "", *load_settings()) if message.startswith("Saved") else (
+    return (message, *load_settings()) if message.startswith("Saved") else (
         message, *(gr.skip(),) * 11
     )
 
@@ -121,6 +121,8 @@ def load_settings() -> tuple[Any, ...]:
     defaults = load_defaults()
     return (
         defaults.model,
+        # A key typed for another model must not stay behind when this one returns.
+        "",
         defaults.temperature,
         defaults.max_tokens,
         defaults.max_iterations,

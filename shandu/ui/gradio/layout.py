@@ -307,6 +307,7 @@ def build_gui() -> gr.Blocks:
 
         settings_outputs = [
             model,
+            api_key_value,
             temperature,
             max_tokens,
             max_iterations,
@@ -321,7 +322,7 @@ def build_gui() -> gr.Blocks:
         save_button.click(
             fn=save_action,
             inputs=config_inputs,
-            outputs=[save_message, api_key_value, *settings_outputs],
+            outputs=[save_message, *settings_outputs],
         )
         # The page is built once per process, so each visit reads the settings
         # saved since, as does opening the panel, for those saved in another tab.

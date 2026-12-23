@@ -14,6 +14,7 @@ from .agents.pipeline import PipelineResearcher
 from .contracts import AISearchResult, DetailLevel, ResearchRequest, ResearchRunResult, RunEvent
 from .orchestrator import Orchestrator
 from .runtime import ModelRuntime, get_async_runner
+from .runtime.gather import close_all
 from .runtime.run_log import ProgressCallback
 from .services.ai_search import AISearchService
 from .services.run_store import RunStore, RunSummary, default_run_store
@@ -133,8 +134,7 @@ class ShanduEngine:
         }
 
     async def aclose(self) -> None:
-        for closable in self._closables:
-            await closable.aclose()
+        await close_all(closable.aclose for closable in self._closables)
 
     def close(self) -> None:
         get_async_runner().run(self.aclose())

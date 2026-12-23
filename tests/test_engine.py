@@ -177,6 +177,21 @@ def test_closing_the_engine_closes_its_services(engine, services) -> None:
     assert services == [FakeSearch, FakeSearch, FakeScraper]
 
 
+def test_a_service_that_fails_to_close_leaves_none_of_the_others_open(engine, services) -> None:
+    failing = engine._closables[0]
+
+    async def fail() -> None:
+        services.append("failed")
+        raise OSError("session is gone")
+
+    failing.aclose = fail
+
+    with pytest.raises(OSError, match="session is gone"):
+        engine.close()
+
+    assert services == ["failed", FakeSearch, FakeScraper]
+
+
 def test_the_engine_from_config_takes_a_writer_override(monkeypatch, tmp_path, services) -> None:
     monkeypatch.setattr("shandu.engine.default_run_store", lambda: RunStore(tmp_path))
 

@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal, TypeVar
 
 import pydantic_ai
@@ -23,6 +24,7 @@ from pydantic_ai.providers import Provider, infer_provider, infer_provider_class
 
 from ..config import ROLES, Role, config, split_model
 from ..services.run_store import UNPRICED
+from .gather import close_all
 
 # Shandu draws its own terminal output.
 pydantic_ai.BANNER_ENABLED = False
@@ -248,7 +250,9 @@ class ModelRuntime:
         return result.output
 
     async def aclose(self) -> None:
-        for model in self._models.values():
+        async def close(model: Model) -> None:
             # Leaving a model closes the HTTP client its provider opened.
             async with model:
                 pass
+
+        await close_all(partial(close, model) for model in self._models.values())

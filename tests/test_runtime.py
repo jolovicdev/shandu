@@ -287,3 +287,27 @@ def test_the_runtime_takes_its_settings_from_the_config(monkeypatch) -> None:
         monkeypatch.setitem(config._config["api"], key, value)
 
     assert ModelRuntime.from_config().settings == RuntimeSettings("a:b", 0.5, 77)
+
+
+def test_a_model_that_fails_to_close_leaves_none_of_the_others_open() -> None:
+    closed = []
+
+    class Closing:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            closed.append(self.name)
+            if self.name != "last":
+                raise OSError(self.name)
+
+    runtime = ModelRuntime(RuntimeSettings(model="m", temperature=0.2, max_tokens=10))
+    runtime._models = {name: Closing(name) for name in ("first", "second", "last")}
+
+    with pytest.raises(OSError, match="first"):
+        asyncio.run(runtime.aclose())
+
+    assert closed == ["first", "second", "last"]

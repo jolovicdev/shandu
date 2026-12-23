@@ -56,6 +56,10 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
     "scraper": {
         "timeout": 20,
         "max_concurrent": 5,
+        "max_concurrent_per_domain": 2,
+        # Seconds between two requests to one site.
+        "domain_base_delay": 0.5,
+        "max_attempts": 3,
         "proxy": None,
     },
 }
@@ -110,10 +114,10 @@ def has_known_provider(model: str) -> bool:
     return True
 
 
-def _temperature(text: str) -> float:
+def _non_negative(text: str) -> float:
     value = float(text)
     if not math.isfinite(value) or value < 0:
-        raise ValueError("not a temperature")
+        raise ValueError("not a number from zero up")
     return value
 
 
@@ -133,7 +137,7 @@ def _file_value(section: str, key: str, value: Any) -> Any:
     if isinstance(default, int):
         return _positive_int(str(value))
     if isinstance(default, float):
-        return _temperature(str(value))
+        return _non_negative(str(value))
     if default is not None and not isinstance(value, type(default)):
         raise ValueError("wrong type")
     if key in _CHOICES and value not in _CHOICES[key]:
@@ -146,7 +150,7 @@ def _file_value(section: str, key: str, value: Any) -> Any:
 _ENV_SETTINGS: tuple[tuple[str, str, str, Callable[[str], Any]], ...] = (
     ("SHANDU_MODEL", "api", "model", str),
     ("SHANDU_API_KEY", "api", "api_key", str),
-    ("SHANDU_TEMPERATURE", "api", "temperature", _temperature),
+    ("SHANDU_TEMPERATURE", "api", "temperature", _non_negative),
     ("SHANDU_MAX_TOKENS", "api", "max_tokens", _positive_int),
     ("SHANDU_STORAGE_DIR", "runtime", "storage_dir", str),
     ("SHANDU_SEARCH_BACKEND", "search", "backend", str),

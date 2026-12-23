@@ -150,6 +150,9 @@ def test_a_malformed_file_is_warned_about_and_ignored(home, caplog, text) -> Non
         ("orchestration", "detail_level", "huge"),
         ("orchestration", "depth_policy", "sometimes"),
         ("scraper", "timeout", "soon"),
+        ("scraper", "max_concurrent_per_domain", 0),
+        ("scraper", "domain_base_delay", -1),
+        ("scraper", "max_attempts", "many"),
     ],
 )
 def test_an_unusable_value_in_the_file_is_warned_about_and_ignored(

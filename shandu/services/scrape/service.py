@@ -36,7 +36,6 @@ from .text import _decode_text_bytes
 logger = logging.getLogger(__name__)
 
 _PAGE_CACHE_MAX = 128
-_MAX_ATTEMPTS = 3
 _BLOCKED_PRIVATE_FETCH_ERROR = "blocked_private_host"
 _MAX_REDIRECT_HOPS = 5
 _MAX_RETRY_AFTER_SECONDS = 30.0
@@ -251,7 +250,11 @@ class ScrapeService:
         self._semaphore = PerLoop(
             lambda: asyncio.Semaphore(max(1, min(self._max_concurrent, 12)))
         )
-        self._domain_scheduler = _DomainScheduler()
+        self._domain_scheduler = _DomainScheduler(
+            max_concurrent_per_domain=int(config.get("scraper", "max_concurrent_per_domain")),
+            base_delay=float(config.get("scraper", "domain_base_delay")),
+        )
+        self._max_attempts = max(1, min(int(config.get("scraper", "max_attempts")), 5))
         self._page_cache: OrderedDict[str, ScrapedPage] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[ScrapedPage]] = {}
         self._session = LoopSession(self._new_session)
@@ -332,10 +335,11 @@ class ScrapeService:
     async def _scrape_with_retry(
         self, url: str, session: aiohttp.ClientSession
     ) -> ScrapedPage:
-        for attempt in range(_MAX_ATTEMPTS):
+        for attempt in range(self._max_attempts):
             result = await self._fetch_one(url, session, attempt)
             # A host that timed out gets one retry, not the full budget.
-            limit = 2 if result.page.fetch_error == "timeout" else _MAX_ATTEMPTS
+            timed_out = result.page.fetch_error == "timeout"
+            limit = min(2, self._max_attempts) if timed_out else self._max_attempts
             if not result.retryable or attempt >= limit - 1:
                 break
             await asyncio.sleep(

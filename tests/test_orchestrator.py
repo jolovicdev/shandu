@@ -29,7 +29,7 @@ from orchestrator_fakes import (
 from pydantic_ai.messages import ToolCallPart
 
 from shandu.contracts import ResearchRequest
-from shandu.orchestrator import NoEvidenceError
+from shandu.orchestrator import FilteredOutError, NoEvidenceError
 from shandu.runtime.models import ProviderRejectedError
 from shandu.services.search import SearchService
 
@@ -526,6 +526,56 @@ def test_runs_sharing_a_runtime_count_their_own_spend(tmp_path) -> None:
     for result in asyncio.run(both()):
         assert result.run_stats["agent_model_calls"] == 6
         assert result.run_stats["usd_spent"] == 0.06
+
+
+def _down(web: FakeSearch) -> None:
+    web.errors = {"query": "backend down"}
+
+
+def _crashing(web: FakeSearch) -> None:
+    async def search(query, max_results):
+        raise RuntimeError("no network")
+
+    web.search = search
+
+
+@pytest.mark.parametrize("filters", [{"include_domains": ["a.org"]}, {"since": "2020-01-01"}])
+@pytest.mark.parametrize(
+    ("breaks", "error"),
+    [(lambda web: None, FilteredOutError), (_down, NoEvidenceError), (_crashing, NoEvidenceError)],
+    ids=["nothing found", "search down", "task crashed"],
+)
+def test_filters_are_blamed_only_when_nothing_else_failed(tmp_path, filters, breaks, error) -> None:
+    web = FakeSearch()
+    breaks(web)
+    # The site filter adds the site to the query.
+    web.errors |= {f"{query} site:a.org": text for query, text in web.errors.items()}
+
+    with pytest.raises(NoEvidenceError) as caught:
+        run(tmp_path, ScriptedRuntime(), web=web, **filters)
+
+    assert type(caught.value) is error
+
+
+@pytest.mark.parametrize("fails", ["page", "model", None])
+def test_an_agentic_task_left_empty_by_a_failure_does_not_blame_the_filters(tmp_path, fails) -> None:
+    url = "https://a.org/x"
+    turns = [[ToolCallPart("read_page", {"url": url})], "Memo."]
+    runtime = ScriptedRuntime(
+        researcher={"page": turns, "model": OUTAGE, None: "Memo."}[fails],
+        planner=planned("query"),
+    )
+
+    with pytest.raises(NoEvidenceError) as caught:
+        run(
+            tmp_path,
+            runtime,
+            scraper=FakeScraper(page(url, fetch_error="timeout")),
+            researcher="agentic",
+            include_domains=["a.org"],
+        )
+
+    assert (type(caught.value) is FilteredOutError) == (fails is None)
 
 
 def test_a_run_that_is_cancelled_says_so(tmp_path) -> None:

@@ -96,6 +96,9 @@ class Assignment:
     # Canonical URLs this run has read, or that a task of this iteration is
     # reading; each task adds its pages so no page is extracted twice.
     claimed: set[str] = field(default_factory=set)
+    # Searches, pages, and model calls that failed, shared like ``claimed``. An
+    # iteration that gathers nothing without one was left empty by its filters.
+    failures: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +228,7 @@ class Researcher:
         ]
         error = backend.last_error_for(query, limit)
         if error:
+            job.failures.append(error)
             await job.log.emit(
                 "error", "search failed", {"trace_type": "search_failed", "query": query}, reason=error
             )

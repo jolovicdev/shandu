@@ -106,6 +106,7 @@ class AgenticResearcher(Researcher):
             )
         except ModelCallError as exc:
             # The pages read before the loop stopped still count as evidence.
+            job.failures.append(str(exc))
             await job.log.fell_back("researcher", "researcher stopped without a memo", exc)
         await job.log.trace(
             "task_memo",
@@ -181,6 +182,7 @@ class AgenticResearcher(Researcher):
         final = page_key(page.url)
         rejection: dict[str, Any] | str = ""
         if page.fetch_error is not None:
+            job.failures.append(page.fetch_error)
             rejection = f"Could not read the page ({page.fetch_error})."
         elif final != key and final in job.claimed:
             rejection = loop.replies.get(final, _ALREADY_READ)

@@ -259,7 +259,10 @@ class Orchestrator:
         if not plan.subagent_tasks:
             return False
 
-        gathered = await self._run_tasks(log, request, state, brief, plan.subagent_tasks)
+        failures: list[str] = []
+        gathered = await self._run_tasks(
+            log, request, state, brief, plan.subagent_tasks, failures
+        )
         evidence = [record for task in gathered if task for record in task.evidence]
         state.evidence += evidence
         state.plans.append(plan)
@@ -273,7 +276,8 @@ class Orchestrator:
             },
         )
         if not state.evidence:
-            if request.include_domains or request.exclude_domains or request.since:
+            filtered = request.include_domains or request.exclude_domains or request.since
+            if filtered and not failures:
                 raise FilteredOutError("Nothing was found within the site and date filters.")
             # The iteration is not saved, so a resume runs it again.
             raise NoEvidenceError(
@@ -350,6 +354,7 @@ class Orchestrator:
         state: _State,
         brief: ResearchBrief,
         tasks: list[SubagentTask],
+        failures: list[str],
     ) -> list[Gathered | None]:
         """What each task gathered, or None for a task that failed."""
         assert log.iteration is not None
@@ -375,12 +380,13 @@ class Orchestrator:
             )
             try:
                 gathered = await researcher.gather(
-                    Assignment(task, request, brief, task_log, claimed)
+                    Assignment(task, request, brief, task_log, claimed, failures)
                 )
             except ProviderRejectedError:
                 raise
             except Exception as exc:
                 logger.warning("Task %s failed", task.task_id, exc_info=True)
+                failures.append(str(exc))
                 await task_log.emit("error", "failed", error=str(exc))
                 return None
             self._store.append_evidence(log.run_id, iteration, gathered.evidence)

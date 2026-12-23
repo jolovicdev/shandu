@@ -73,6 +73,8 @@ class GuiRunState:
     error: str = ""
     error_detail: str = ""
     can_continue: bool = True
+    # The report was written from a run that was cut short.
+    unfinished: bool = False
     # When a run was started: a clock while it works, a date once it is stored.
     clock_start: float = field(default_factory=time.time)
     started: str = ""
@@ -147,7 +149,8 @@ class GuiRunState:
 
     @property
     def resumable(self) -> bool:
-        return self.stage in ("stopped", "failed") and bool(self.run_id) and self.can_continue
+        ended_early = self.stage in ("stopped", "failed") or self.unfinished
+        return ended_early and bool(self.run_id) and self.can_continue
 
     def progress_html(self) -> str:
         """The question with its checklist while the run works, or why it ended early."""
@@ -219,6 +222,8 @@ class GuiRunState:
             sentences.append(f"{supported} of {kept} citations fully supported{rest}.")
         if self.metrics.get("stopped_at_cost_budget"):
             sentences.append("Research stopped at its budget.")
+        if self.unfinished:
+            sentences.append("Its research was cut short.")
         if self.started:
             sentences.append(f"{self.started}.".replace(" ", "\N{NO-BREAK SPACE}"))
         return " ".join(sentences)

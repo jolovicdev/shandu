@@ -460,6 +460,7 @@ def saved_report(run_id: str, question: str) -> None:
     store = default_run_store()
     store.create(run_id, ResearchRequest(query=question), None)
     store.save_report(run_id, f"# {question}", [], {})
+    store.set_status(run_id, "completed")
 
 
 def test_a_recent_report_opens_the_row_that_was_clicked() -> None:
@@ -491,6 +492,20 @@ def test_a_run_without_a_report_opens_to_be_continued() -> None:
     assert "<b>unfinished question</b>Stopped." in stopped[PROGRESS]
     assert visible(stopped[CONTINUE]) and stopped[RUN_ID] == "a"
     assert not visible(stopped[DOWNLOAD])
+
+
+@pytest.mark.parametrize("status", ["running", "cancelled", "failed"])
+def test_a_report_written_from_a_run_cut_short_can_still_be_continued(status) -> None:
+    saved_report("a", "a question")
+    default_run_store().set_status("a", status)
+    (sample,) = actions.library_samples(actions.list_recent_reports())
+
+    page = actions.open_report(sample)
+
+    assert sample[1].startswith("Not finished")
+    assert "Its research was cut short." in page[HEADING]
+    assert visible(page[DOWNLOAD]) and visible(page[CONTINUE])
+    assert page[PROGRESS] == ""
 
 
 def test_the_address_names_the_report_to_open() -> None:

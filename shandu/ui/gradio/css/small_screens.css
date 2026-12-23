@@ -3,6 +3,10 @@
     grid-template-columns: minmax(0, 41rem);
   }
 
+  .shandu-run:has(~ .shandu-reading .shandu-heading) {
+    padding-left: max(20px, calc((100% - 41rem) / 2)) !important;
+  }
+
   /* The report leads on one column; the contents list would push it off screen. */
   .shandu-rail {
     position: static;

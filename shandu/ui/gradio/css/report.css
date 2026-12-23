@@ -9,6 +9,11 @@
   padding: clamp(16px, 5vh, 52px) 20px 0 !important;
 }
 
+/* Continue, over the report of a run that was cut short, starts where its text does. */
+.shandu-run:has(~ .shandu-reading .shandu-heading) {
+  padding-left: calc((100% - 284px - 41rem) / 2 + 284px) !important;
+}
+
 .shandu-reading > .column {
   min-width: 0 !important;
 }

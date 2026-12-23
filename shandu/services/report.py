@@ -68,6 +68,8 @@ class RecentReport:
     started_at: str
     citations: int | None
     usd_spent: float | None
+    has_report: bool = True
+    # A run that was cut short can have a report too, rewritten from what it read.
     finished: bool = True
     cost_is_partial: bool = False
 
@@ -90,7 +92,9 @@ def list_recent_reports() -> list[RecentReport]:
                 started_at=started.strftime("%d %b %Y, %H:%M"),
                 citations=run.citation_count,
                 usd_spent=run.usd_spent,
-                finished=run.report_path is not None,
+                has_report=run.report_path is not None,
+                finished=run.report_path is not None
+                and run.status not in ("running", "cancelled", "failed"),
                 cost_is_partial=run.cost_is_partial,
             )
         )

@@ -410,8 +410,9 @@ def open_report(
     state = GuiRunState(started=saved.started_at if saved else "")
     if saved is None:
         state.fail(f"Saved report {run_id[:8]} is no longer on disk.")
-    elif saved.finished:
+    elif saved.has_report:
         state.finish(default_run_store().load_result(run_id))
+        state.unfinished = not saved.finished
     else:
         stored = default_run_store().load(run_id)
         state.run_id, state.query = run_id, stored.request.query

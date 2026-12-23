@@ -14,7 +14,7 @@ from shandu.agents.lead import LeadAgent
 from shandu.contracts import ResearchRequest
 from shandu.orchestrator import Orchestrator
 from shandu.runtime.models import ProviderRejectedError
-from shandu.services.run_store import RunStore
+from shandu.services.run_store import UNPRICED, RunStore
 from shandu.services.scrape.models import PageLink
 
 _BLOG = "https://blog.example.com/post"
@@ -54,6 +54,27 @@ class _HangingScraper(FakeScraper):
         if url == _PAPER:
             await asyncio.sleep(5)
         return await super().scrape(url)
+
+
+class _FreeTurns(_Runtime):
+    """The researcher's own model reports no price; the extractor's does."""
+
+    async def _respond(self, messages, info):
+        response = await super()._respond(messages, info)
+        if self.requests[-1] == "researcher":
+            response.usage.cost = None
+        return response
+
+
+def test_every_turn_without_a_price_is_counted_and_no_page_twice(tmp_path) -> None:
+    runtime = _FreeTurns(read(_BLOG), read(_PAPER), "Memo.", cost="0.01")
+    job = assignment(tmp_path)
+
+    asyncio.run(agent(runtime).gather(job))
+
+    assert job.log.usage.requests == 5
+    assert job.log.usage.details[UNPRICED] == 3
+    assert float(job.log.usage.cost) == 0.02
 
 
 def test_the_loop_follows_a_link_to_the_primary_source(tmp_path) -> None:

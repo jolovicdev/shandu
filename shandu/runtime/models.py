@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
 import pydantic_ai
-from pydantic_ai import Agent, RunUsage, UsageLimits
+from pydantic_ai import Agent, ModelResponse, RunUsage, UsageLimits, capture_run_messages
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelAuthenticationError,
@@ -215,20 +215,21 @@ class ModelRuntime:
         # counts everything in the object it is checked against.
         spent = RunUsage()
         try:
-            async with asyncio.timeout(seconds):
-                result = await agent.run(
-                    prompt,
-                    deps=deps,
-                    model=self.model_for(role),
-                    model_settings={
-                        "temperature": self.settings.temperature,
-                        "max_tokens": self.settings.max_tokens,
-                        "max_retries": _TRANSPORT_RETRIES,
-                    },
-                    usage=spent,
-                    usage_limits=UsageLimits(request_limit=request_limit),
-                    retries={"output": _OUTPUT_RETRIES},
-                )
+            with capture_run_messages() as messages:
+                async with asyncio.timeout(seconds):
+                    result = await agent.run(
+                        prompt,
+                        deps=deps,
+                        model=self.model_for(role),
+                        model_settings={
+                            "temperature": self.settings.temperature,
+                            "max_tokens": self.settings.max_tokens,
+                            "max_retries": _TRANSPORT_RETRIES,
+                        },
+                        usage=spent,
+                        usage_limits=UsageLimits(request_limit=request_limit),
+                        retries={"output": _OUTPUT_RETRIES},
+                    )
         except TimeoutError as exc:
             raise ModelCallError(f"timed out after {seconds:g} seconds") from exc
         except (AgentRunError, UserError) as exc:
@@ -237,8 +238,12 @@ class ModelRuntime:
                 raise ProviderRejectedError(kind, message) from exc
             raise ModelCallError(message[:300]) from exc
         finally:
-            if spent.requests and spent.cost is None:
-                spent.details[UNPRICED] = spent.requests
+            # The sum of the costs does not show that a response came without one.
+            unpriced = sum(
+                isinstance(reply, ModelResponse) and reply.usage.cost is None for reply in messages
+            )
+            if unpriced:
+                spent.details[UNPRICED] = unpriced
             usage.incr(spent)
         return result.output
 

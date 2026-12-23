@@ -27,6 +27,7 @@ from shandu.runtime.models import (
     build_model,
     missing_key_variable,
 )
+from shandu.services.run_store import UNPRICED
 
 _text = Agent(name="text")
 
@@ -108,6 +109,33 @@ def test_a_failed_call_still_counts_what_it_spent() -> None:
     assert usage.requests == 4
     assert usage.total_tokens == 440
     assert float(usage.cost) == 0.04
+
+
+class _SometimesPriced(ScriptedRuntime):
+    """Every reply costs a cent but the first, which reports no price."""
+
+    async def _respond(self, messages, info):
+        response = await super()._respond(messages, info)
+        if len(self.requests) == 1:
+            response.usage.cost = None
+        return response
+
+
+@pytest.mark.parametrize(
+    ("replies", "requests"), [(["not a number", {"response": 3}], 2), ("not a number", 4)]
+)
+def test_a_reply_without_a_price_is_counted_beside_priced_ones(replies, requests) -> None:
+    agent = Agent(name="text", output_type=int)
+    usage = RunUsage()
+
+    try:
+        call(_SometimesPriced(cost="0.01", text=replies), agent, usage)
+    except ModelCallError:
+        assert requests == 4
+
+    assert usage.requests == requests
+    assert float(usage.cost) == pytest.approx(0.01 * (requests - 1))
+    assert usage.details[UNPRICED] == 1
 
 
 def test_the_request_limit_counts_one_call_not_the_shared_usage() -> None:

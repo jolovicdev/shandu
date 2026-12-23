@@ -7,10 +7,14 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from scrape_fakes import FakeResponse, FakeSession
 
 from shandu.services import scholarly
 from shandu.services.per_loop import LoopSession
 from shandu.services.scholarly import ScholarlySearchService
+from shandu.services.scrape import ScrapeService
+from shandu.services.scrape import service as scraper_module
+from shandu.services.throttle import Throttle
 
 _ARXIV_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -353,10 +357,37 @@ def test_scholarly_http_error_redacts_api_key_query_params(monkeypatch) -> None:
     asyncio.run(run())
 
 
+def test_pubmed_searches_and_abstracts_share_one_rate_limit(monkeypatch) -> None:
+    assert scholarly.eutils_throttle is scraper_module.eutils_throttle
+    waits: list[str] = []
+
+    class Recording(Throttle):
+        async def wait(self) -> None:
+            waits.append("wait")
+
+    shared = Recording(0)
+    monkeypatch.setattr(scholarly, "eutils_throttle", shared)
+    monkeypatch.setattr(scraper_module, "eutils_throttle", shared)
+    record = FakeResponse(b"1. J. 2024.\n\nTitle.", headers={"content-type": "text/plain"})
+
+    async def run() -> None:
+        scraper, session = ScrapeService(), FakeSession(lambda url: record)
+        await scraper.scrape("https://pubmed.ncbi.nlm.nih.gov/1/", session)
+        assert waits == ["wait"]
+        await scraper.scrape("https://example.com/", session)
+        assert waits == ["wait"]
+
+    asyncio.run(run())
+
+    service = ScholarlySearchService()
+    for url in (scholarly._PUBMED_SEARCH_URL, scholarly._PUBMED_SUMMARY_URL):
+        assert service._throttle_for(url) is shared
+
+
 def test_provider_throttle_serves_one_event_loop_after_another() -> None:
     # An engine awaited under asyncio.run twice drives its services from two
     # loops; the spacing between provider calls must hold in the second one.
-    throttle = scholarly._Throttle(0.01)
+    throttle = Throttle(0.01)
 
     async def run() -> None:
         await asyncio.gather(throttle.wait(), throttle.wait(), throttle.wait())

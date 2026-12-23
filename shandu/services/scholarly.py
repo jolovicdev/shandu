@@ -13,23 +13,20 @@ from typing import Any
 
 import aiohttp
 
-from .per_loop import LoopSession, PerLoop
+from .per_loop import LoopSession
 from .normalize import normalize_host
 from .search import SearchHit, host_matches
+from .throttle import EUTILS_URL, Throttle, eutils_throttle
 
 logger = logging.getLogger(__name__)
 
 _ARXIV_URL = "https://export.arxiv.org/api/query"
 _OPENALEX_URL = "https://api.openalex.org/works"
-_PUBMED_SEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-_PUBMED_SUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+_PUBMED_SEARCH_URL = f"{EUTILS_URL}/esearch.fcgi"
+_PUBMED_SUMMARY_URL = f"{EUTILS_URL}/esummary.fcgi"
 _ATOM = "{http://www.w3.org/2005/Atom}"
 # arXiv asks API clients to leave 3 seconds between calls.
 _ARXIV_INTERVAL_SECONDS = 3.0
-# NCBI allows three E-utilities requests a second without an API key. Calls
-# spaced exactly that far apart arrive closer together under parallel tasks
-# and draw 429s, so the spacing keeps a margin.
-_PUBMED_INTERVAL_SECONDS = 0.5
 _SNIPPET_CHARS = 400
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
 _SITE_OPERATOR = re.compile(r"(?<!\w)-?site:[^\s()\[\]]+", re.IGNORECASE)
@@ -63,22 +60,6 @@ class _RateLimitSpent(Exception):
     def __init__(self, seconds: int) -> None:
         super().__init__(f"rate limit spent for {seconds} seconds")
         self.seconds = seconds
-
-
-class _Throttle:
-    """Keeps a minimum interval between calls to one provider across tasks."""
-
-    def __init__(self, interval: float) -> None:
-        self._interval = interval
-        self._lock = PerLoop(asyncio.Lock)
-        self._last = 0.0
-
-    async def wait(self) -> None:
-        async with self._lock.get():
-            delay = self._last + self._interval - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            self._last = time.monotonic()
 
 
 def _strip_site_operators(query: str) -> str:
@@ -144,8 +125,7 @@ class ScholarlySearchService:
                 trust_env=True,
             )
         )
-        self._arxiv_throttle = _Throttle(_ARXIV_INTERVAL_SECONDS)
-        self._pubmed_throttle = _Throttle(_PUBMED_INTERVAL_SECONDS)
+        self._arxiv_throttle = Throttle(_ARXIV_INTERVAL_SECONDS)
         self._errors: OrderedDict[str, str] = OrderedDict()
         self._resting_until: dict[str, float] = {}
 
@@ -245,11 +225,11 @@ class ScholarlySearchService:
             safe_url = str(response.url.with_query(None))
             raise RuntimeError(f"HTTP {response.status}{reason} from {safe_url}")
 
-    def _throttle_for(self, url: str) -> _Throttle | None:
+    def _throttle_for(self, url: str) -> Throttle | None:
         if url == _ARXIV_URL:
             return self._arxiv_throttle
         if url in (_PUBMED_SEARCH_URL, _PUBMED_SUMMARY_URL):
-            return self._pubmed_throttle
+            return eutils_throttle
         return None
 
     async def _get(self, url: str, params: dict[str, Any]) -> str:

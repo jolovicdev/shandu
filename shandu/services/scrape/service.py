@@ -17,6 +17,7 @@ import aiohttp
 from ...config import config
 from ..normalize import iso_date
 from ..per_loop import LoopSession, PerLoop
+from ..throttle import EUTILS_URL, eutils_throttle
 from .article import _extract_html
 from .constants import (
     _HEADERS,
@@ -172,7 +173,7 @@ def canonicalize_url(url: str) -> str:
 _ARXIV_ABSTRACT_URL = re.compile(r"^https?://(?:www\.)?arxiv\.org/abs/(?P<paper>[^?#]+)")
 _PUBMED_URL = re.compile(r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/(?P<pmid>\d+)/?$")
 _PUBMED_RECORD_URL = (
-    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    f"{EUTILS_URL}/efetch.fcgi"
     "?db=pubmed&rettype=abstract&retmode=text&tool=shandu&id="
 )
 
@@ -396,6 +397,8 @@ class ScrapeService:
         await self._domain_scheduler.acquire(domain)
         try:
             async with self._semaphore.get():
+                if request_url.startswith(EUTILS_URL):
+                    await eutils_throttle.wait()
                 try:
                     headers = dict(_HEADERS)
                     if attempt > 0:

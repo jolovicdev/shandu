@@ -5,15 +5,22 @@ from __future__ import annotations
 import re
 from datetime import date
 
-# With them, the halves of an emoji cut in two: JSON can carry one, but no file
-# or request can be written with it.
-_UNPRINTABLE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+# With the control characters, the halves of an emoji cut in two: JSON can carry
+# one, but no file or request can be written with it.
+_UNPRINTABLE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+_LINE_BREAKS = re.compile(r"\r\n?|[\x0b\x0c]")
+# Text decoded as Latin-1 holds its dashes and quotes as these control characters.
+_WINDOWS_PUNCTUATION = {
+    code: bytes([code]).decode("cp1252", errors="ignore") for code in range(0x80, 0xA0)
+}
 
 
 def printable(text: str) -> str:
     """Text without control characters, which could drive the terminal that
-    prints it, or lone surrogates, which cannot be encoded."""
-    return _UNPRINTABLE.sub("", text.replace("\r\n", "\n"))
+    prints it, or lone surrogates, which cannot be encoded. The ones that stand
+    for a dash or a line break become it, so the numbers beside them stay apart."""
+    text = _LINE_BREAKS.sub("\n", text).translate(_WINDOWS_PUNCTUATION)
+    return _UNPRINTABLE.sub("", text)
 
 
 def normalize_host(host: str) -> str:

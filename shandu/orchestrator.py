@@ -382,6 +382,7 @@ class Orchestrator:
                 gathered = await researcher.gather(
                     Assignment(task, request, brief, task_log, claimed, failures)
                 )
+                self._store.append_evidence(log.run_id, iteration, gathered.evidence)
             except ProviderRejectedError:
                 raise
             except Exception as exc:
@@ -389,7 +390,6 @@ class Orchestrator:
                 failures.append(str(exc))
                 await task_log.emit("error", "failed", error=str(exc))
                 return None
-            self._store.append_evidence(log.run_id, iteration, gathered.evidence)
             finished += 1
             await task_log.emit(
                 "search",

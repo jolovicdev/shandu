@@ -31,6 +31,7 @@ from pydantic_ai.messages import ToolCallPart
 from shandu.contracts import ResearchRequest
 from shandu.orchestrator import FilteredOutError, NoEvidenceError
 from shandu.runtime.models import ProviderRejectedError
+from shandu.services.run_store import RunStore
 from shandu.services.search import SearchService
 
 
@@ -271,6 +272,38 @@ def test_a_task_that_crashes_leaves_the_others(tmp_path) -> None:
     assert failed.payload["error"] == "scraper bug"
     (done,) = [e for e in events if e.message == "Iteration 1 subagents completed"]
     assert done.metrics["task_errors"] == 1
+
+
+def test_a_snippet_cut_inside_an_emoji_is_stored_without_the_half(tmp_path) -> None:
+    web = FakeSearch([hit("https://a.org/x", "Launch \ud83d", "Launch day is here \ud83d")])
+    scraper = FakeScraper(page("https://a.org/x", "", fetch_error="403"))
+
+    result = run(tmp_path, ScriptedRuntime(), web=web, scraper=scraper)
+
+    (record,) = result.evidence
+    assert "Launch day is here" in record.extracted_text
+    store, run_id = only_run(tmp_path)
+    assert store.load(run_id).status["status"] == "completed"
+    assert "\ud83d" not in store.report_path(run_id).read_text(encoding="utf-8")
+
+
+def test_a_task_whose_evidence_cannot_be_stored_leaves_the_others(tmp_path, monkeypatch) -> None:
+    append = RunStore.append_evidence
+
+    def failing(self, run_id, iteration, records):
+        if records[0].task_id == "task_1":
+            raise UnicodeEncodeError("utf-8", "\ud83d", 0, 1, "surrogates not allowed")
+        append(self, run_id, iteration, records)
+
+    monkeypatch.setattr(RunStore, "append_evidence", failing)
+
+    result = run(
+        tmp_path,
+        ScriptedRuntime(planner=planned("bad", "fine")),
+        web=web_for(bad="https://a.org/bad", fine="https://b.org/fine"),
+    )
+
+    assert [record.task_id for record in result.evidence] == ["task_2"]
 
 
 def test_a_page_is_read_once_and_a_failed_fetch_is_tried_again(tmp_path) -> None:

@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 from datetime import date
 
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# With them, the halves of an emoji cut in two: JSON can carry one, but no file
+# or request can be written with it.
+_UNPRINTABLE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def printable(text: str) -> str:
-    """Text without control characters, which could drive the terminal that prints it."""
-    return _CONTROL_CHARS.sub("", text.replace("\r\n", "\n"))
+    """Text without control characters, which could drive the terminal that
+    prints it, or lone surrogates, which cannot be encoded."""
+    return _UNPRINTABLE.sub("", text.replace("\r\n", "\n"))
 
 
 def normalize_host(host: str) -> str:

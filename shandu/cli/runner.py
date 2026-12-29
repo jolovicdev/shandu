@@ -152,6 +152,8 @@ def resume_hint(run_id: str, again: str = "resume", flags: str = "") -> str:
 def rejection_fix(exc: ProviderRejectedError, writer_model: str | None = None) -> str:
     if exc.kind == "credit":
         return "Add credit with the model provider."
+    if exc.kind == "address":
+        return "An OpenAI-compatible server works as openai:model with its address in OPENAI_BASE_URL."
     if exc.kind == "model":
         fix = "`shandu info` shows the model in use; `shandu configure` or SHANDU_MODEL changes it."
         return f"Check the writer model {writer_model} given with --model. {fix}" if writer_model else fix

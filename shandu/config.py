@@ -103,6 +103,11 @@ def split_model(model: str) -> tuple[str, str]:
     return _PROVIDER_ALIASES.get(provider, provider), name
 
 
+def provider_names(provider: str) -> list[str]:
+    """The provider's name, then the ones LiteLLM has for it."""
+    return [provider, *(old for old, new in _PROVIDER_ALIASES.items() if new == provider)]
+
+
 def has_known_provider(model: str) -> bool:
     try:
         infer_provider_class(split_model(model)[0])

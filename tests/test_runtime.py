@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
+from aiohttp import web
 from fakes import BRIEF, ScriptedRuntime
 from pydantic_ai import Agent, RunUsage
 from pydantic_ai.exceptions import (
@@ -25,6 +27,7 @@ from shandu.runtime.models import (
     RuntimeSettings,
     api_key,
     build_model,
+    key_variables,
     missing_key_variable,
 )
 from shandu.services.run_store import UNPRICED
@@ -182,12 +185,14 @@ def test_model_names_are_read_in_both_spellings(written, read) -> None:
 
 @pytest.fixture
 def keys(monkeypatch):
-    """Sets the default model and saved key, with no provider key exported."""
+    """Sets the default model and saved key, with no provider key or address exported."""
+    for variable in list(os.environ):
+        if variable.endswith(("_BASE_URL", "_API_BASE")):
+            monkeypatch.delenv(variable)
     for variable in (
         "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY",
         "OPENROUTER_API_KEY",
-        "OLLAMA_BASE_URL",
         "OLLAMA_API_KEY",
         "PYDANTIC_AI_GATEWAY_API_KEY",
     ):
@@ -242,6 +247,85 @@ def test_ollama_needs_no_key_and_defaults_to_the_local_server(keys) -> None:
     keys()
 
     assert build_model("ollama:llama3").base_url.startswith("http://localhost:11434/v1")
+
+
+@pytest.mark.parametrize(
+    ("model", "variable", "address", "used"),
+    [
+        ("openai/local", "OPENAI_API_BASE", "http://box:1/v1", "http://box:1/v1"),
+        ("openai:local", "OPENAI_BASE_URL", "http://box:1/v1/", "http://box:1/v1"),
+        ("openai-responses:m", "OPENAI_BASE_URL", "http://box:1/v1", "http://box:1/v1"),
+        ("ollama/m", "OLLAMA_API_BASE", "http://box:1", "http://box:1/v1"),
+        ("ollama:m", "OLLAMA_BASE_URL", "http://box:1/v1", "http://box:1/v1"),
+        ("deepseek/m", "DEEPSEEK_API_BASE", "http://box:1/beta", "http://box:1/beta"),
+        ("openrouter/a/m", "OPENROUTER_API_BASE", "http://box:1/api/v1", "http://box:1/api/v1"),
+        ("moonshot/m", "MOONSHOT_API_BASE", "http://box:1/v1", "http://box:1/v1"),
+        # These clients add the path themselves.
+        ("anthropic/m", "ANTHROPIC_API_BASE", "http://box:1/v1/messages", "http://box:1"),
+        ("anthropic:m", "ANTHROPIC_BASE_URL", "http://box:1", "http://box:1"),
+        ("groq/m", "GROQ_API_BASE", "http://box:1/openai/v1", "http://box:1"),
+        ("mistral/m", "MISTRAL_API_BASE", "http://box:1/v1", "http://box:1"),
+    ],
+)
+def test_a_providers_address_can_be_set_in_both_spellings(
+    keys, monkeypatch, model, variable, address, used
+) -> None:
+    keys(**{variable: address})
+    for key in key_variables(model):
+        monkeypatch.setenv(key, "sk-test")
+
+    assert build_model(model).base_url.rstrip("/") == used
+
+
+def test_an_address_that_cannot_be_used_is_refused_not_ignored(keys) -> None:
+    keys(GEMINI_API_KEY="sk-test", GEMINI_API_BASE="http://box:1")
+
+    with pytest.raises(ProviderRejectedError, match="GEMINI_API_BASE") as rejected:
+        build_model("gemini/m")
+
+    assert rejected.value.kind == "address"
+
+
+@pytest.mark.parametrize(
+    ("model", "address", "path"),
+    [
+        ("openai:m", "", "/v1/chat/completions"),
+        ("openai-responses:m", "", "/v1/responses"),
+        # OpenAI itself keeps the API that Pydantic AI picks for it.
+        ("openai:m", "https://api.openai.com/v1", None),
+    ],
+)
+def test_an_openai_compatible_server_is_called_over_chat_completions(
+    keys, model, address, path
+) -> None:
+    asked = []
+
+    async def handler(request: web.Request) -> web.Response:
+        asked.append((request.path, request.headers["Authorization"]))
+        return web.json_response({"error": {"message": "busy"}}, status=400)
+
+    async def main() -> str:
+        server = web.AppRunner(web.Application())
+        server.app.router.add_route("*", "/{path:.*}", handler)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = server.addresses[0][1]
+        keys(OPENAI_API_KEY="sk-test", OPENAI_BASE_URL=address or f"http://127.0.0.1:{port}/v1")
+        runtime = ModelRuntime(RuntimeSettings(model=model, temperature=0.2, max_tokens=10))
+        try:
+            if path:
+                with pytest.raises(ModelCallError, match="busy"):
+                    await runtime.call(_text, "hi", role="writer", usage=RunUsage())
+            return type(runtime.model_for("writer")).__name__
+        finally:
+            await runtime.aclose()
+            await server.cleanup()
+
+    kind = asyncio.run(main())
+
+    assert asked == ([(path, "Bearer sk-test")] if path else [])
+    assert kind == ("OpenAIChatModel" if path == "/v1/chat/completions" else "OpenAIResponsesModel")
 
 
 def test_a_gateway_model_uses_the_gateways_key(keys) -> None:

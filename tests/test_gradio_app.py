@@ -605,3 +605,13 @@ def test_the_gui_may_serve_reports_from_the_runs_directory(monkeypatch) -> None:
     app_module.launch_gui()
 
     assert launched["allowed_paths"] == [str(default_run_store().root)]
+
+
+def test_every_kind_of_provider_refusal_has_a_message() -> None:
+    from typing import get_args
+
+    from shandu.runtime.models import ProviderRejectedError, RejectionKind
+    from shandu.ui.gradio.actions import _error_message
+
+    for kind in get_args(RejectionKind):
+        assert _error_message(ProviderRejectedError(kind, "detail"))

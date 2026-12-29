@@ -45,6 +45,7 @@ _REJECTION_HINTS = {
     "key": "The model provider rejected the API key. Check API key in Settings.",
     "model": "The model provider does not know this model. Check Model in Settings.",
     "credit": "The model provider account is out of credit. Add credit with the provider, then run again.",
+    "address": "Shandu cannot use the address set for this model provider. Unset it, or pick another model in Settings.",
 }
 _ERROR_HINTS = (
     (ModelRateLimitError, "The model provider is rate limiting requests. Wait a minute, then run again."),

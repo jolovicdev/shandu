@@ -177,6 +177,7 @@ Settings can come from environment variables, a local `.env` file, or `~/.shandu
 | `SHANDU_MODEL` | Default model for all roles (`deepseek:deepseek-flash`). |
 | `SHANDU_MODEL_PLANNER`, `_RESEARCHER`, `_EXTRACTOR`, `_SYNTHESIZER`, `_WRITER`, `_AUDITOR` | Override a single role. Extraction makes most of the calls, so pairing a cheap extractor with a stronger writer cuts cost fast. |
 | `SHANDU_API_KEY` | A key for the default model's provider, used when the provider's own variable is unset. |
+| `OPENAI_BASE_URL`, `OLLAMA_BASE_URL`, ... | The address of a private or self-hosted server, as `PROVIDER_BASE_URL`. The `PROVIDER_API_BASE` names from Shandu 4 work too. An OpenAI-compatible server is `openai:model` with its address in `OPENAI_BASE_URL`; it is called over Chat Completions, or over the Responses API as `openai-responses:model`. |
 | `SHANDU_TEMPERATURE`, `SHANDU_MAX_TOKENS` | Sampling temperature (default `0.2`) and output cap (default `32768`). |
 | `SHANDU_STORAGE_DIR` | Where runs are stored (default `~/.shandu/storage`). |
 | `SHANDU_SEARCH_BACKEND` | `ddgs` (default), or an API backend: `tavily` (`TAVILY_API_KEY`), `brave` (`BRAVE_API_KEY`), `exa` (`EXA_API_KEY`), or `searxng` (`SEARXNG_URL` with JSON enabled). Falls back to `ddgs` if unset. |

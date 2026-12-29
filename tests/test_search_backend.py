@@ -18,14 +18,71 @@ def test_search_service_constructs() -> None:
     assert service._get_cached(service._cache_key("q", 3)) is None
 
 
-def test_search_backends_pair_engines_with_auto_fallback() -> None:
+def test_the_search_names_only_engines_ddgs_has_and_falls_back_to_all_of_them() -> None:
+    from ddgs.engines import ENGINES
+
     from shandu.services.search import _TEXT_BACKENDS
 
-    assert "lite" not in _TEXT_BACKENDS
-    assert "html" not in _TEXT_BACKENDS
-    primary = _TEXT_BACKENDS[0].split(",")
-    assert primary == ["bing", "yahoo"]
-    assert _TEXT_BACKENDS[-1] == "auto"
+    primary, fallback = _TEXT_BACKENDS
+    enabled = ENGINES["text"].keys()
+    # ddgs drops a disabled engine from the list without an error, and a search
+    # left with one engine comes back empty whenever that one is down.
+    assert len(enabled & set(primary.split(","))) >= 2
+    assert fallback == "auto"
+
+
+class _LinksClient:
+    """Answers each backend in turn with results that have these links."""
+
+    def __init__(self, *links: list[str]) -> None:
+        self._links = list(links)
+
+    def text(self, **_):
+        return [{"href": href, "title": "t", "body": "b"} for href in self._links.pop(0)]
+
+
+def _searched(*links: list[str]) -> tuple[SearchService, list[str]]:
+    service = SearchService()
+    client = _LinksClient(*links)
+    service._ddgs = lambda *, timeout: client
+    with mock.patch("shandu.services.search._SEARCH_RETRY_DELAY_SECONDS", 0):
+        hits = asyncio.run(service.search("q", 5))
+    return service, [hit.url for hit in hits]
+
+
+def test_a_click_through_link_becomes_the_page_it_leads_to() -> None:
+    _, urls = _searched(
+        [
+            "//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2Fp%3Fx%3D1%26y%3D2&rut=9f",
+            "https://duckduckgo.com/l/?uddg=https://b.example/&rut=9f",
+            "https://c.example/l/?uddg=https://elsewhere.example/",
+        ]
+    )
+
+    assert urls == [
+        "https://a.example/p?x=1&y=2",
+        "https://b.example/",
+        "https://c.example/l/?uddg=https://elsewhere.example/",
+    ]
+
+
+def test_a_result_that_links_to_no_page_is_dropped() -> None:
+    _, urls = _searched(["/go/v1/abc", "", "//duckduckgo.com/l/?rut=9f", "https://a.example/"])
+
+    assert urls == ["https://a.example/"]
+
+
+def test_a_backend_whose_links_all_lead_nowhere_gives_way_to_the_next() -> None:
+    _, urls = _searched(["/go/v1/abc"], ["https://a.example/"])
+
+    assert urls == ["https://a.example/"]
+
+
+def test_a_search_whose_links_all_lead_nowhere_says_so() -> None:
+    service, urls = _searched(*[["/go/v1/abc"]] * 4)
+
+    assert urls == []
+    assert "no result links to a page" in (service.last_error_for("q", 5) or "")
 
 
 def test_search_cache_evicts_oldest() -> None:

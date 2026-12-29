@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Collection, Mapping
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from ddgs import DDGS
 from pydantic import BaseModel, field_validator
@@ -24,14 +24,12 @@ logger = logging.getLogger(__name__)
 # logger's level on its first message only, so this must run before any search.
 logging.getLogger("primp.impersonate").setLevel(logging.ERROR)
 
-# ddgs 9.x text backends. A comma-delimited entry queries those engines in
-# parallel threads and merges URL-deduped results, so the primary entry gets
-# per-query source diversity and survives either engine having a bad day;
-# "auto" stays as the everything-else fallback. "lite"/"html" were
-# duckduckgo_search names rejected by ddgs. As of ddgs 9.10 in September
-# 2026, "brave" answers HTTP 429 and "duckduckgo" returns no results on
-# every query, while "bing" and "yahoo" both return full result pages.
-_TEXT_BACKENDS: tuple[str, ...] = ("bing,yahoo", "auto")
+# ddgs text backends, tried in order. A comma-delimited entry queries those
+# engines together and merges their results, so one engine having a bad day does
+# not empty a search. These three are the general web engines ddgs 9.16 has
+# enabled; it skips a name it does not know, while ddgs 9.10 answers one by
+# querying every engine it has. "auto" adds the encyclopedias.
+_TEXT_BACKENDS: tuple[str, ...] = ("duckduckgo,yahoo,startpage", "auto")
 _SEARCH_CACHE_MAX = 256
 _SEARCH_CONCURRENCY = 4
 _SEARCH_RETRY_DELAY_SECONDS = 1.0
@@ -44,7 +42,7 @@ class SearchHit(BaseModel):
     snippet: str
     published_at: str | None = None
 
-    @field_validator("title", "snippet")
+    @field_validator("url", "title", "snippet")
     @classmethod
     def _printable(cls, text: str) -> str:
         return printable(text)
@@ -62,6 +60,21 @@ def host_matches(url: str, domains: Collection[str]) -> bool:
     except ValueError:
         return False
     return any(host == domain or host.endswith(f".{domain}") for domain in domains)
+
+
+def _direct_url(href: str) -> str:
+    """The page a result links to, or "" when the link does not name one."""
+    try:
+        parts = urlparse(href.strip())
+        host = parts.hostname or ""
+        # ddgs 9.16.2 passes on DuckDuckGo's click-through links, which have no
+        # scheme and hold the page in a parameter.
+        if (host == "duckduckgo.com" or host.endswith(".duckduckgo.com")) and parts.path == "/l/":
+            href = parse_qs(parts.query).get("uddg", [""])[0]
+            parts = urlparse(href)
+    except ValueError:
+        return ""
+    return href.strip() if parts.scheme in ("http", "https") and parts.netloc else ""
 
 
 class SearchService:
@@ -219,12 +232,18 @@ class SearchService:
         backend: str,
     ) -> list[Mapping[str, Any]]:
         client = self._ddgs(timeout=12)
-        return list(
-            client.text(
-                query=query,
-                region=self._region,
-                safesearch=self._safesearch,
-                max_results=max_results,
-                backend=backend,
-            )
+        found = client.text(
+            query=query,
+            region=self._region,
+            safesearch=self._safesearch,
+            max_results=max_results,
+            backend=backend,
         )
+        entries: list[Mapping[str, Any]] = [
+            {**entry, "href": _direct_url(str(entry.get("href") or ""))} for entry in found
+        ]
+        usable = [entry for entry in entries if entry["href"]]
+        if entries and not usable:
+            # An error, so that the next backend is tried and the run can say why.
+            raise ValueError("no result links to a page")
+        return usable
